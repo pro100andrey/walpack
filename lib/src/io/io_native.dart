@@ -4,9 +4,11 @@ import 'dart:typed_data';
 
 import '../backend/async_mutex.dart';
 import '../backend/storage_backend.dart';
+import '../engine/walpack.dart';
 import '../errors.dart';
 import '../integrity/crc32c.dart';
 import '../integrity/xxh32.dart';
+import 'posix_fs.dart';
 
 const _smallSegmentThreshold = 4096;
 const _stagingBufferLimit = 16384;
@@ -38,11 +40,16 @@ Future<StorageBackend> openNativeFileBackend(
   readOnly: readOnly,
 );
 
-/// Creates the default [TempDirLockStrategy] for a file at [path].
+/// Creates the default [AdjacentLockStrategy] for a file at [path].
+///
+/// The lock file location is derived only from the container path, so every
+/// process opening the same container coordinates through the same lock no
+/// matter its environment (`TMPDIR`, `XDG_RUNTIME_DIR`, user, sandbox).
 LockStrategy defaultNativeLockStrategy(
   String path, {
   required bool readOnly,
-}) => TempDirLockStrategy(path);
+  Duration? timeout,
+}) => AdjacentLockStrategy(path, readOnly: readOnly, timeout: timeout);
 
 /// Native `dart:io` [StorageBackend] built on [RandomAccessFile].
 ///
@@ -58,7 +65,8 @@ LockStrategy defaultNativeLockStrategy(
 ///   ([copyRangeTo]).
 /// - Performs Copy-on-Write [atomicReplace] using a sibling temp file,
 ///   explicit `flush()`, and OS `rename()`.
-final class IoStorageBackend implements FastCopyStorageBackend {
+final class IoStorageBackend
+    implements FastCopyStorageBackend, TransientHandleStorageBackend {
   IoStorageBackend._(
     this.path,
     this._raf, {
@@ -99,7 +107,7 @@ final class IoStorageBackend implements FastCopyStorageBackend {
         readOnly: readOnly,
         ioMode: ioMode,
         keepHandleOpen: keepOpen,
-      ),
+      ).._needsDirectorySync = !exists,
     );
   }
 
@@ -115,11 +123,17 @@ final class IoStorageBackend implements FastCopyStorageBackend {
   /// Whether the OS [RandomAccessFile] descriptor stays open between calls.
   final bool keepHandleOpen;
 
+  @override
+  bool get reopensOnEachAccess => !keepHandleOpen;
+
   RandomAccessFile? _raf;
   Uint8List? _stagingBuffer;
   var _closed = false;
   var _tempCounter = 0;
   var _knownPos = -1;
+
+  /// Set while a freshly created file's directory entry is not yet durable.
+  var _needsDirectorySync = false;
 
   RandomAccessFile _requireOpen() {
     if (_closed) {
@@ -538,6 +552,15 @@ final class IoStorageBackend implements FastCopyStorageBackend {
       } else {
         await raf.flush();
       }
+      if (_needsDirectorySync) {
+        final dir = File(path).absolute.parent.path;
+        if (ioMode == .sync) {
+          PosixFs.syncDirectory(dir);
+        } else {
+          await PosixFs.syncDirectoryAsync(dir);
+        }
+        _needsDirectorySync = false;
+      }
     } finally {
       _releaseIfTransient();
     }
@@ -554,7 +577,12 @@ final class IoStorageBackend implements FastCopyStorageBackend {
       throw StateError('IoStorageBackend ($path) is closed');
     }
 
-    final tempPath = '$path.compact.$pid.${_tempCounter++}.tmp';
+    // Replace the real file behind a symlink instead of the link itself.
+    final targetPath = _resolveReplaceTarget(path);
+    _sweepStaleCompactionTemps(targetPath);
+    final originalMode = _readPermissionBits(targetPath);
+
+    final tempPath = '$targetPath.compact.$pid.${_tempCounter++}.tmp';
     final tempFile = File(tempPath);
     if (tempFile.existsSync()) {
       tempFile.deleteSync();
@@ -567,11 +595,16 @@ final class IoStorageBackend implements FastCopyStorageBackend {
       ioMode: ioMode,
       keepHandleOpen: true,
     );
+    // The temp name never needs to be durable: only the rename below does.
+    tempBackend._needsDirectorySync = false;
 
     try {
       await buildTemp(tempBackend);
       await tempBackend.flush();
       await tempBackend.close();
+      if (originalMode != null) {
+        PosixFs.chmod(tempPath, originalMode);
+      }
 
       final oldRaf = _raf;
       _knownPos = -1;
@@ -580,18 +613,26 @@ final class IoStorageBackend implements FastCopyStorageBackend {
         if (oldRaf != null) {
           await oldRaf.close();
         }
-        await tempFile.rename(path);
+        await tempFile.rename(targetPath);
         if (keepHandleOpen) {
           _raf = await File(path).open(mode: FileMode.append);
         }
       } else {
-        await tempFile.rename(path);
+        await tempFile.rename(targetPath);
         _raf = null;
         if (oldRaf != null) {
           await oldRaf.close();
         }
         _raf = await File(path).open(mode: FileMode.append);
       }
+      // Make the rename itself durable before reporting success.
+      final dir = File(targetPath).absolute.parent.path;
+      if (ioMode == .sync) {
+        PosixFs.syncDirectory(dir);
+      } else {
+        await PosixFs.syncDirectoryAsync(dir);
+      }
+      _needsDirectorySync = false;
     } on Object {
       _knownPos = -1;
       try {
@@ -650,27 +691,159 @@ final class IoStorageBackend implements FastCopyStorageBackend {
   }
 }
 
+var _backupCounter = 0;
+
+/// File-system backups for native platforms.
+extension WalPackFileBackup on WalPack {
+  /// Writes a consistent copy of this container to [path] atomically.
+  ///
+  /// The copy is built in a sibling temp file, flushed, and renamed over
+  /// [path] (with a parent-directory fsync on POSIX), so [path] always holds
+  /// either the previous file or a complete backup. Safe while other
+  /// processes keep committing.
+  Future<void> backupToFile(String path) async {
+    if (isClosed) {
+      throw const WalPackClosedException();
+    }
+    if (backend case final IoStorageBackend io
+        when _canonicalizePath(io.path) == _canonicalizePath(path)) {
+      throw ArgumentError.value(path, 'path', 'Cannot back up onto itself');
+    }
+    // Unique per call so concurrent backups to one path never share a temp.
+    final tempPath = '$path.backup.$pid.${_backupCounter++}.tmp';
+    final tempFile = File(tempPath);
+    if (tempFile.existsSync()) {
+      tempFile.deleteSync();
+    }
+    final dest = await IoStorageBackend.open(
+      tempPath,
+      createIfMissing: true,
+      readOnly: false,
+      keepHandleOpen: true,
+    );
+    // Only the final rename needs a durable directory entry.
+    dest._needsDirectorySync = false;
+    try {
+      await copyTo(dest);
+      await dest.close();
+      await tempFile.rename(path);
+      await PosixFs.syncDirectoryAsync(File(path).absolute.parent.path);
+    } on Object {
+      try {
+        await dest.close();
+      } on Object {
+        // Never let cleanup errors hide the original failure or the temp.
+      }
+      try {
+        if (tempFile.existsSync()) {
+          tempFile.deleteSync();
+        }
+      } on Object {
+        // Best-effort cleanup.
+      }
+      rethrow;
+    }
+  }
+}
+
+String _resolveReplaceTarget(String path) {
+  try {
+    if (FileSystemEntity.isLinkSync(path)) {
+      return File(path).resolveSymbolicLinksSync();
+    }
+  } on Object {
+    // Fall back to the literal path.
+  }
+  return path;
+}
+
+int? _readPermissionBits(String path) {
+  if (Platform.isWindows) {
+    return null;
+  }
+  try {
+    final stat = File(path).statSync();
+    if (stat.type == FileSystemEntityType.notFound) {
+      return null;
+    }
+    return stat.mode & 0xFFF;
+  } on Object {
+    return null;
+  }
+}
+
+/// Deletes `<target>.compact.<pid>.<n>.tmp` files orphaned by a crash during
+/// an earlier compaction. Runs under the exclusive container lock, so no live
+/// compaction can own them.
+void _sweepStaleCompactionTemps(String targetPath) {
+  try {
+    final target = File(targetPath).absolute;
+    final dir = target.parent;
+    final sep = Platform.pathSeparator;
+    final base = target.path.substring(target.path.lastIndexOf(sep) + 1);
+    final pattern = RegExp(
+      '^${RegExp.escape(base)}\\.compact\\.\\d+\\.\\d+\\.tmp\$',
+    );
+    for (final entity in dir.listSync(followLinks: false)) {
+      if (entity is! File) {
+        continue;
+      }
+      final name = entity.path.substring(entity.path.lastIndexOf(sep) + 1);
+      if (pattern.hasMatch(name)) {
+        try {
+          entity.deleteSync();
+        } on Object {
+          // Ignore files we cannot remove.
+        }
+      }
+    }
+  } on Object {
+    // Sweeping is best-effort housekeeping.
+  }
+}
+
 final class _SharedLockSlot {
-  _SharedLockSlot(this.lockPath);
+  _SharedLockSlot(this.lockPath, {required this.readOnly});
 
   final String lockPath;
+
+  /// Whether every handle sharing this slot is read-only (opens the lock file
+  /// without write access when it already exists).
+  bool readOnly;
   final mutex = AsyncMutex();
   final genBuf = Uint8List(8);
   late final genView = ByteData.sublistView(genBuf);
   RandomAccessFile? raf;
+  var _rafWritable = false;
   var refCount = 0;
 
+  /// Opens (or returns) the lock descriptor. Must run inside [mutex] so no
+  /// lock is held while an upgrade closes a read-only descriptor (closing any
+  /// descriptor drops every POSIX record lock this process holds on it).
   RandomAccessFile ensureOpenSync() {
     final existing = raf;
     if (existing != null) {
-      return existing;
+      if (_rafWritable || readOnly) {
+        return existing;
+      }
+      raf = null;
+      existing.closeSync();
     }
     final file = File(lockPath);
+    if (readOnly && file.existsSync()) {
+      // A shared lock only needs read access, so read-only peers work in
+      // directories they cannot write to.
+      final opened = file.openSync();
+      raf = opened;
+      _rafWritable = false;
+      return opened;
+    }
     if (!file.parent.existsSync()) {
       file.parent.createSync(recursive: true);
     }
     final opened = file.openSync(mode: FileMode.append);
     raf = opened;
+    _rafWritable = true;
     return opened;
   }
 
@@ -691,13 +864,17 @@ final _processLockRegistry = <String, _SharedLockSlot>{};
 
 enum _LockHoldMode { none, shared, exclusive }
 
-_SharedLockSlot _acquireLockSlot(String lockPath) {
+_SharedLockSlot _acquireLockSlot(String lockPath, {required bool readOnly}) {
   final existing = _processLockRegistry[lockPath];
   if (existing != null) {
     existing.refCount++;
+    if (!readOnly) {
+      // A writable handle joined: the descriptor is upgraded on next use.
+      existing.readOnly = false;
+    }
     return existing;
   }
-  final created = _SharedLockSlot(lockPath)..refCount = 1;
+  final created = _SharedLockSlot(lockPath, readOnly: readOnly)..refCount = 1;
   _processLockRegistry[lockPath] = created;
   return created;
 }
@@ -712,11 +889,25 @@ _SharedLockSlot _acquireLockSlot(String lockPath) {
 /// descriptors unnecessarily.
 abstract base class _FileLockStrategyBase
     implements GenerationAwareLockStrategy {
-  _FileLockStrategyBase(String lockPath)
-    : _slot = _acquireLockSlot(lockPath),
-      _lockPath = lockPath;
+  _FileLockStrategyBase(
+    String lockPath, {
+    required bool readOnly,
+    Duration? timeout,
+  }) : _timeout = _checkTimeout(timeout),
+       _slot = _acquireLockSlot(lockPath, readOnly: readOnly),
+       _lockPath = lockPath;
+
+  static Duration? _checkTimeout(Duration? timeout) {
+    if (timeout != null && timeout.isNegative) {
+      throw ArgumentError.value(timeout, 'timeout', 'Must not be negative');
+    }
+    return timeout;
+  }
 
   final String _lockPath;
+
+  /// Maximum time to wait for a contended OS lock (`null` waits forever).
+  final Duration? _timeout;
   final _SharedLockSlot _slot;
   var _closed = false;
   _LockHoldMode _holdMode = .none;
@@ -779,17 +970,47 @@ abstract base class _FileLockStrategyBase
     Future<T> Function() action,
   ) {
     if (_closed) {
-      throw const WalPackLockException('LockStrategy has been closed');
+      return Future<T>.error(
+        const WalPackLockException('LockStrategy has been closed'),
+      );
     }
     return _slot.mutex.synchronized(() async {
       final RandomAccessFile raf;
       try {
         raf = _slot.ensureOpenSync();
+      } on FileSystemException catch (error) {
+        if (holdMode == .shared &&
+            _slot.readOnly &&
+            !File(_lockPath).existsSync()) {
+          // Read-only access where the lock file cannot be created (e.g. a
+          // read-only directory): no peer with the same permissions can
+          // create it either, so proceed unlocked. Readers never truncate
+          // or write, so a concurrent torn append is simply ignored.
+          _holdMode = holdMode;
+          try {
+            return await action();
+          } finally {
+            _holdMode = .none;
+          }
+        }
+        throw WalPackLockException(
+          'Failed to open lock file $_lockPath',
+          error,
+        );
+      }
+      try {
         try {
           raf.lockSync(nonBlockingMode);
         } on FileSystemException {
-          await raf.lock(blockingMode);
+          final timeout = _timeout;
+          if (timeout == null) {
+            await raf.lock(blockingMode);
+          } else {
+            await _lockWithTimeout(raf, nonBlockingMode, timeout);
+          }
         }
+      } on WalPackLockException {
+        rethrow;
       } on Object catch (error) {
         throw WalPackLockException(
           'Failed to acquire file lock on $_lockPath',
@@ -809,6 +1030,34 @@ abstract base class _FileLockStrategyBase
         }
       }
     });
+  }
+
+  Future<void> _lockWithTimeout(
+    RandomAccessFile raf,
+    FileLock mode,
+    Duration timeout,
+  ) async {
+    // Monotonic clock: wall-clock jumps (NTP) must not stretch the wait.
+    final elapsed = Stopwatch()..start();
+    var delay = const Duration(milliseconds: 1);
+    while (true) {
+      final remaining = timeout - elapsed.elapsed;
+      if (remaining <= Duration.zero) {
+        throw WalPackLockException(
+          'Timed out after ${timeout.inMilliseconds} ms waiting for lock '
+          '$_lockPath (another process holds it)',
+        );
+      }
+      await Future<void>.delayed(delay < remaining ? delay : remaining);
+      try {
+        raf.lockSync(mode);
+        return;
+      } on FileSystemException {
+        if (delay < const Duration(milliseconds: 50)) {
+          delay *= 2;
+        }
+      }
+    }
   }
 
   @override
@@ -831,6 +1080,14 @@ String _canonicalizePath(String targetPath) {
       : targetPath;
   final file = File(normalized);
   final abs = file.absolute.path;
+  if (file.existsSync()) {
+    // Resolves symlinks to the file itself (and, on Windows, its true case).
+    try {
+      return file.resolveSymbolicLinksSync();
+    } on Object {
+      // Fall through to parent-only resolution.
+    }
+  }
   final sep = Platform.pathSeparator;
   final idx = abs.lastIndexOf(sep);
   if (idx <= 0) {
@@ -849,36 +1106,53 @@ String _canonicalizePath(String targetPath) {
   return abs;
 }
 
-/// Recommended multi-process [LockStrategy] that keeps the project directory
-/// strictly single-file by placing a tiny lock file inside the OS
-/// runtime/temp directory (`XDG_RUNTIME_DIR` or `Directory.systemTemp`).
+/// Multi-process [LockStrategy] that keeps the container directory strictly
+/// single-file by placing a tiny lock file in `lockDirectory` (default:
+/// `Directory.systemTemp`).
 ///
-/// Storing the lock outside the target path also ensures the lock inode never
-/// changes when `compact()` atomically `rename()`s the container file.
+/// **Every process opening the container must resolve the same lock
+/// directory**: processes with different `TMPDIR` values (for example a GUI
+/// session versus a cron job, a container, or another user) would lock
+/// different files and lose mutual exclusion. Pass an explicit
+/// `lockDirectory` shared by all peers, or use the default
+/// [AdjacentLockStrategy], whose location depends only on the container path.
 final class TempDirLockStrategy extends _FileLockStrategyBase {
   /// Creates a [TempDirLockStrategy] for the container at [targetPath].
-  TempDirLockStrategy(String targetPath, {String? lockDirectory})
-    : super(_resolveTempLockPath(targetPath, lockDirectory));
+  TempDirLockStrategy(
+    String targetPath, {
+    String? lockDirectory,
+    super.readOnly = false,
+    super.timeout,
+  }) : super(_resolveTempLockPath(targetPath, lockDirectory));
 
   static String _resolveTempLockPath(String targetPath, String? lockDirectory) {
     final canonical = _canonicalizePath(targetPath);
     final bytes = utf8.encode(canonical);
     final h1 = xxh32(bytes).toRadixString(16).padLeft(8, '0');
     final h2 = crc32c(bytes).toRadixString(16).padLeft(8, '0');
-    final dir =
-        lockDirectory ??
-        Platform.environment['XDG_RUNTIME_DIR'] ??
-        Directory.systemTemp.path;
+    final dir = lockDirectory ?? Directory.systemTemp.path;
     return '$dir${Platform.pathSeparator}walpack_locks'
         '${Platform.pathSeparator}$h1$h2.lock';
   }
 }
 
-/// Multi-process [LockStrategy] storing `<targetPath>.lock` directly next to
-/// the container file (useful on network/shared filesystems where all peers must
-/// see the same lock file path regardless of temp directory location).
+/// Default multi-process [LockStrategy] storing `<targetPath>.lock` directly
+/// next to the container file.
+///
+/// The lock location depends only on the (symlink-resolved) container path,
+/// so all peers coordinate correctly regardless of environment variables,
+/// users, or temp directories. The lock file's inode never changes when
+/// `compact()` atomically `rename()`s the container.
 final class AdjacentLockStrategy extends _FileLockStrategyBase {
   /// Creates an [AdjacentLockStrategy] for the container at [targetPath].
-  AdjacentLockStrategy(String targetPath)
-    : super('${_canonicalizePath(targetPath)}.lock');
+  ///
+  /// With [readOnly], an existing lock file is opened without write access.
+  ///
+  /// With [timeout], a contended lock is retried with backoff and fails with
+  /// `WalPackLockException` instead of waiting forever.
+  AdjacentLockStrategy(
+    String targetPath, {
+    super.readOnly = false,
+    super.timeout,
+  }) : super('${_canonicalizePath(targetPath)}.lock');
 }

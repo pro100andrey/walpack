@@ -142,7 +142,7 @@ Future<void> _benchMemoryAndDisk() async {
       await walDiskBuffered.appendOp(opType: 1, payload: op64);
     });
     stdout.writeln(
-      'WAL 64B op append (Disk, flush=false, TempDirLock): '
+      'WAL 64B op append (Disk, flush=false, AdjacentLock): '
       '${appendDiskNoFlushUs.toStringAsFixed(2)} us/op',
     );
 

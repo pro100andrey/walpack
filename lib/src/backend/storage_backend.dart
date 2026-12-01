@@ -59,6 +59,19 @@ abstract interface class FastCopyStorageBackend implements StorageBackend {
   });
 }
 
+/// Optional capability for backends that re-resolve their storage location on
+/// every operation instead of pinning one open descriptor (for example the
+/// Windows file backend, which closes its handle between calls).
+///
+/// Such backends observe an external `compact()` replacement immediately, so
+/// `WalPack` re-validates the compaction generation before every read to
+/// avoid resolving stale offsets against the new file.
+abstract interface class TransientHandleStorageBackend
+    implements StorageBackend {
+  /// Whether each operation re-opens the underlying storage location.
+  bool get reopensOnEachAccess;
+}
+
 /// Inter-process / inter-handle concurrency locking abstraction.
 ///
 /// Note that [withSharedLock] and [withExclusiveLock] may be called

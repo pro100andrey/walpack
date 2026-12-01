@@ -79,7 +79,11 @@ Future<CompactionOutput> compactContainer({
       writerPool: writerPool,
       limits: options.limits,
     );
-    rewrite(compactBuilder);
+    try {
+      runSyncBuilderCallback(rewrite, compactBuilder, 'rewrite');
+    } finally {
+      compactBuilder.seal();
+    }
   }
 
   final overrides =
@@ -142,60 +146,96 @@ Future<CompactionOutput> compactContainer({
     var cursor = superblockSize;
     final snapshotMetas = <ChunkMeta>[];
 
-    for (final key in sortedKeys) {
-      final aligned = align8(cursor);
-      final pad = aligned - cursor;
-      if (pad > 0) {
-        await temp.writeSegmentsAt(cursor, [
-          Uint8List.sublistView(_zeroPad, 0, pad),
-        ]);
-        cursor = aligned;
-      }
-
-      final override = overrides[key];
-      final ChunkMeta nextMeta;
-      if (override != null) {
-        if (override.storedBytes.isNotEmpty) {
-          await temp.writeSegmentsAt(cursor, [override.storedBytes]);
+    // Chunks are laid out in key order (so prefix/range reads stay
+    // contiguous), but small pass-through chunks are fetched per window with
+    // offset-sorted coalesced reads and written as batched segments instead
+    // of one read + write per chunk.
+    final out = _SegmentBatch(temp);
+    var windowStart = 0;
+    while (windowStart < sortedKeys.length) {
+      var windowEnd = windowStart;
+      var windowBytes = 0;
+      final smallMetas = <ChunkMeta>[];
+      while (windowEnd < sortedKeys.length &&
+          windowEnd - windowStart < _windowMaxKeys &&
+          windowBytes < _windowMaxBytes) {
+        final key = sortedKeys[windowEnd];
+        if (!overrides.containsKey(key)) {
+          final meta = liveChunks[key]!;
+          if (meta.storedLength > 0 && meta.storedLength <= _smallChunkMax) {
+            smallMetas.add(meta);
+            windowBytes += meta.storedLength;
+          }
         }
-        nextMeta = ChunkMeta(
-          key: override.key,
-          kind: override.kind,
-          codecId: override.codecId,
-          flags: override.flags,
-          offset: cursor,
-          storedLength: override.storedBytes.length,
-          rawLength: override.rawLength,
-          payloadCrc32: override.payloadCrc32,
-          contentHash: override.contentHash,
-          isInWal: false,
-        );
-        cursor += override.storedBytes.length;
-      } else {
-        final oldMeta = liveChunks[key]!;
-        if (backend case final FastCopyStorageBackend fastSource) {
-          await fastSource.copyRangeTo(
-            sourceOffset: oldMeta.offset,
-            length: oldMeta.storedLength,
-            dest: temp,
-            destOffset: cursor,
+        windowEnd++;
+      }
+      final loaded = await _readCoalesced(backend, smallMetas);
+
+      for (var k = windowStart; k < windowEnd; k++) {
+        final key = sortedKeys[k];
+        final aligned = align8(cursor);
+        final pad = aligned - cursor;
+        if (pad > 0) {
+          out.add(cursor, Uint8List.sublistView(_zeroPad, 0, pad));
+          cursor = aligned;
+        }
+
+        final override = overrides[key];
+        final ChunkMeta nextMeta;
+        if (override != null) {
+          if (override.storedBytes.isNotEmpty) {
+            out.add(cursor, override.storedBytes);
+          }
+          nextMeta = ChunkMeta(
+            key: override.key,
+            kind: override.kind,
+            codecId: override.codecId,
+            flags: override.flags,
+            offset: cursor,
+            storedLength: override.storedBytes.length,
+            rawLength: override.rawLength,
+            payloadCrc32: override.payloadCrc32,
+            contentHash: override.contentHash,
+            isInWal: false,
           );
+          cursor += override.storedBytes.length;
         } else {
-          await _streamCopyRawChunk(
-            source: backend,
-            dest: temp,
-            sourceOffset: oldMeta.offset,
-            destOffset: cursor,
-            length: oldMeta.storedLength,
-          );
+          final oldMeta = liveChunks[key]!;
+          final small = loaded[key];
+          if (small != null) {
+            out.add(cursor, small);
+          } else if (oldMeta.storedLength > 0) {
+            await out.flush();
+            if (backend case final FastCopyStorageBackend fastSource) {
+              await fastSource.copyRangeTo(
+                sourceOffset: oldMeta.offset,
+                length: oldMeta.storedLength,
+                dest: temp,
+                destOffset: cursor,
+              );
+            } else {
+              await _streamCopyRawChunk(
+                source: backend,
+                dest: temp,
+                sourceOffset: oldMeta.offset,
+                destOffset: cursor,
+                length: oldMeta.storedLength,
+              );
+            }
+          }
+          nextMeta = oldMeta.copyForSnapshot(newOffset: cursor);
+          cursor += oldMeta.storedLength;
         }
-        nextMeta = oldMeta.copyForSnapshot(newOffset: cursor);
-        cursor += oldMeta.storedLength;
-      }
 
-      snapshotMetas.add(nextMeta);
-      newChunks[key] = nextMeta;
+        snapshotMetas.add(nextMeta);
+        newChunks[key] = nextMeta;
+        if (out.pendingBytes >= _batchFlushBytes) {
+          await out.flush();
+        }
+      }
+      windowStart = windowEnd;
     }
+    await out.flush();
 
     final tocOffset = align8(cursor);
     final tocPad = tocOffset - cursor;
@@ -207,7 +247,10 @@ Future<CompactionOutput> compactContainer({
       cursor = tocOffset;
     }
 
-    final tocWriter = writerPool.acquireInstance(snapshotMetas.length * 48);
+    // `acquireInstance` rejects a zero size (empty snapshot after deletes).
+    final tocWriter = writerPool.acquireInstance(
+      snapshotMetas.length * 48 + 64,
+    );
     final Uint8List tocBytes;
     try {
       tocBytes = encodeToc(snapshotMetas, writer: tocWriter);
@@ -240,7 +283,9 @@ Future<CompactionOutput> compactContainer({
       }
       final exported = nextIndexes.exportForCompaction(keyToOrdinal);
       if (exported.intIndexes.isNotEmpty || exported.stringIndexes.isNotEmpty) {
-        final idxWriter = writerPool.acquireInstance(sortedKeys.length * 16);
+        final idxWriter = writerPool.acquireInstance(
+          sortedKeys.length * 16 + 64,
+        );
         try {
           indexBytes = encodeBaseIndex(
             intIndexes: exported.intIndexes,
@@ -269,6 +314,7 @@ Future<CompactionOutput> compactContainer({
         puts: const [],
         deletes: const [],
         writerPool: writerPool,
+        limits: options.limits,
       );
       await temp.writeSegmentsAt(walCursor, encoded.segments);
       walCursor += encoded.totalBytes;
@@ -308,6 +354,93 @@ Future<CompactionOutput> compactContainer({
     walFrames: newWalFrames,
     walEndOffset: newWalEndOffset,
   );
+}
+
+/// Chunks at most this large are batched during compaction; larger ones are
+/// streamed individually.
+const int _smallChunkMax = 64 * 1024;
+
+/// Maximum keys / stored bytes of small chunks gathered per read window.
+const _windowMaxKeys = 1024;
+const int _windowMaxBytes = 1024 * 1024;
+
+/// Coalescing bounds for window reads (gap between chunks, total span).
+const int _coalesceMaxGap = 64 * 1024;
+const int _coalesceMaxSpan = 1024 * 1024;
+
+/// Pending output bytes that trigger a batched write.
+const int _batchFlushBytes = 1024 * 1024;
+
+/// Reads [metas] with offset-sorted coalesced reads and returns zero-copy
+/// views of each chunk's stored bytes keyed by chunk key.
+Future<Map<String, Uint8List>> _readCoalesced(
+  StorageBackend source,
+  List<ChunkMeta> metas,
+) async {
+  final result = <String, Uint8List>{};
+  if (metas.isEmpty) {
+    return result;
+  }
+  metas.sort((a, b) => a.offset.compareTo(b.offset));
+  var i = 0;
+  while (i < metas.length) {
+    final spanStart = metas[i].offset;
+    var spanEnd = spanStart + metas[i].storedLength;
+    var j = i + 1;
+    while (j < metas.length) {
+      final next = metas[j];
+      final nextEnd = next.offset + next.storedLength;
+      if (next.offset - spanEnd > _coalesceMaxGap ||
+          nextEnd - spanStart > _coalesceMaxSpan) {
+        break;
+      }
+      if (nextEnd > spanEnd) {
+        spanEnd = nextEnd;
+      }
+      j++;
+    }
+    final span = await source.readAt(spanStart, spanEnd - spanStart);
+    for (var k = i; k < j; k++) {
+      final meta = metas[k];
+      final rel = meta.offset - spanStart;
+      result[meta.key] = Uint8List.sublistView(
+        span,
+        rel,
+        rel + meta.storedLength,
+      );
+    }
+    i = j;
+  }
+  return result;
+}
+
+/// Accumulates contiguous output segments and writes them with a single
+/// vectored `writeSegmentsAt` call.
+final class _SegmentBatch {
+  _SegmentBatch(this._dest);
+
+  final StorageBackend _dest;
+  final _segments = <Uint8List>[];
+  var _start = 0;
+  var pendingBytes = 0;
+
+  void add(int offset, Uint8List bytes) {
+    if (_segments.isEmpty) {
+      _start = offset;
+    }
+    assert(offset == _start + pendingBytes, 'segments must be contiguous');
+    _segments.add(bytes);
+    pendingBytes += bytes.length;
+  }
+
+  Future<void> flush() async {
+    if (_segments.isEmpty) {
+      return;
+    }
+    await _dest.writeSegmentsAt(_start, List<Uint8List>.of(_segments));
+    _segments.clear();
+    pendingBytes = 0;
+  }
 }
 
 Future<void> _streamCopyRawChunk({

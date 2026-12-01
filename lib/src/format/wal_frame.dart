@@ -259,6 +259,34 @@ final class DecodedFrameMetadata {
   final Map<String, ChunkIndexData> putIndexes;
 }
 
+/// Largest `payloadLen` representable by the u32 frame header field.
+const maxEncodablePayloadLen = 0xFFFFFFFF;
+
+/// Throws [ArgumentError] if a frame with [indexLen] metadata bytes and a
+/// total [payloadLen] would be rejected by a scanner using [limits].
+///
+/// Enforced before any byte is written so a commit can never be acknowledged
+/// and then discarded on the next open.
+void checkFrameLimits({
+  required int indexLen,
+  required int payloadLen,
+  required WalPackLimits limits,
+}) {
+  if (indexLen > limits.maxIndexHeaderBytes) {
+    throw ArgumentError(
+      'Commit metadata ($indexLen bytes) exceeds maxIndexHeaderBytes '
+      '(${limits.maxIndexHeaderBytes}); split the transaction',
+    );
+  }
+  if (payloadLen > limits.maxFramePayloadBytes ||
+      payloadLen > maxEncodablePayloadLen) {
+    throw ArgumentError(
+      'Commit payload ($payloadLen bytes) exceeds maxFramePayloadBytes '
+      '(${limits.maxFramePayloadBytes}); split the transaction',
+    );
+  }
+}
+
 /// Builds a scatter-gather `CommitFrame` for [fileOffset] with zero copying of
 /// large [ops] or [puts] payloads.
 EncodedCommitFrame buildCommitFrameSegments({
@@ -268,6 +296,7 @@ EncodedCommitFrame buildCommitFrameSegments({
   required List<PendingChunkPut> puts,
   required List<String> deletes,
   required BinaryWriterPool writerPool,
+  WalPackLimits limits = const WalPackLimits.standard(),
 }) {
   final metaWriter = writerPool.acquireInstance(
     256 + ops.length * 16 + puts.length * 48 + deletes.length * 24,
@@ -343,6 +372,18 @@ EncodedCommitFrame buildCommitFrameSegments({
     }
 
     final indexLen = metaWriter.bytesWritten;
+    var dataBytes = 0;
+    for (final op in ops) {
+      dataBytes += op.storedBytes.length;
+    }
+    for (final put in puts) {
+      dataBytes += put.storedBytes.length;
+    }
+    checkFrameLimits(
+      indexLen: indexLen,
+      payloadLen: 4 + indexLen + dataBytes,
+      limits: limits,
+    );
     final dataStartRel = 4 + indexLen;
     var runningDataRel = dataStartRel;
 
@@ -498,11 +539,13 @@ EncodedCommitFrame buildSingleOpFrameBytes({
   required int rawLength,
   required Uint8List storedBytes,
   required BinaryWriterPool writerPool,
+  WalPackLimits limits = const WalPackLimits.standard(),
 }) {
   const indexLen = 19;
   const dataRelOffset = 4 + indexLen;
   final storedLen = storedBytes.length;
   final payloadLen = dataRelOffset + storedLen;
+  checkFrameLimits(indexLen: indexLen, payloadLen: payloadLen, limits: limits);
   final totalFrameBytes = frameHeaderSize + payloadLen + frameTrailerSize;
   final useCopy = storedLen <= 4096;
   final writer = writerPool.acquireInstance(
@@ -600,8 +643,11 @@ EncodedCommitFrame buildSingleOpFrameBytes({
 
 /// Validates and decodes a 24-byte WAL frame header.
 ///
-/// Returns `null` if the header magic, CRC32-C, or structural fields fail
-/// validation (allowing WAL scanning to distinguish torn/incomplete tails).
+/// Returns `null` if the header magic or CRC32-C fail validation (allowing WAL
+/// scanning to distinguish torn/incomplete tails). Structural fields of an
+/// intact header (frame type, flags, `payloadLen`, `seq`) are validated by
+/// [validateFrameHeader] so unsupported frames are never mistaken for torn
+/// writes.
 ParsedFrameHeader? tryParseFrameHeader(Uint8List bytes) {
   if (bytes.length < frameHeaderSize) {
     return null;
@@ -614,21 +660,26 @@ ParsedFrameHeader? tryParseFrameHeader(Uint8List bytes) {
     return null;
   }
 
-  final r = BinaryReader(bytes)..skip(4);
+  // Validate the header CRC before decoding any field so garbage bytes can
+  // never trip platform-specific range checks (e.g. 53-bit `seq` on JS).
+  final r = BinaryReader(bytes);
+  if (r.getUint32(20, .little) != crc32c(bytes, 0, 20)) {
+    return null;
+  }
+
+  r.skip(4);
   final frameType = r.readUint8();
   final flags = r.readUint8();
   final itemCount = r.readUint16(.little);
-  final seq = readSafeUint64(r);
+  int seq;
+  try {
+    seq = readSafeUint64(r);
+  } on WalPackCorruptException {
+    // CRC-valid but unrepresentable on this platform (JS 53-bit): report it
+    // as an intact-but-invalid header so it is never mistaken for a torn tail.
+    seq = -1;
+  }
   final payloadLen = r.readUint32(.little);
-  final storedCrc = r.readUint32(.little);
-
-  final computedCrc = crc32c(bytes, 0, 20);
-  if (storedCrc != computedCrc) {
-    return null;
-  }
-  if (frameType != frameTypeTxBatch || payloadLen < 4 || seq < 1) {
-    return null;
-  }
 
   return ParsedFrameHeader(
     frameType: frameType,
@@ -637,6 +688,26 @@ ParsedFrameHeader? tryParseFrameHeader(Uint8List bytes) {
     seq: seq,
     payloadLen: payloadLen,
   );
+}
+
+/// Returns a description of why an intact (CRC-valid) [header] is not a
+/// supported `txBatch` frame, or `null` if it is valid.
+String? validateFrameHeader(ParsedFrameHeader header) {
+  if (header.frameType != frameTypeTxBatch) {
+    return 'unsupported frame type ${header.frameType}';
+  }
+  if ((header.flags & ~frameFlagsKnownMask) != 0) {
+    return 'unknown frame flags 0x${header.flags.toRadixString(16)}';
+  }
+  if (header.payloadLen < 4) {
+    return 'payload length ${header.payloadLen} < 4';
+  }
+  if (header.seq < 1) {
+    return header.seq == -1
+        ? 'seq not representable on this platform'
+        : 'invalid seq ${header.seq}';
+  }
+  return null;
 }
 
 /// Validates the 8-byte WAL frame trailer magic (`COMT`) and returns its stored
@@ -708,6 +779,7 @@ DecodedFrameMetadata? tryDecodeFrameMetadata({
       return null;
     }
     final puts = <ChunkMeta>[];
+    final seenPutKeys = <String>{};
     for (var i = 0; i < putCount; i++) {
       final key = readBoundedVarString(r, limits.maxKeyLength);
       final kind = r.readUint8();
@@ -722,6 +794,9 @@ DecodedFrameMetadata? tryDecodeFrameMetadata({
       if (rawLen > limits.maxChunkRawBytes ||
           relOffset < dataStartRel ||
           relOffset + storedLen > payloadLen) {
+        return null;
+      }
+      if (!seenPutKeys.add(key)) {
         return null;
       }
       puts.add(
@@ -769,6 +844,9 @@ DecodedFrameMetadata? tryDecodeFrameMetadata({
         final ints = <String, int>{};
         for (var j = 0; j < intCount; j++) {
           final name = readBoundedVarString(r, limits.maxKeyLength);
+          if (ints.containsKey(name)) {
+            return null;
+          }
           ints[name] = readSafeInt64(r);
         }
         final strCount = r.readVarUint();
@@ -778,6 +856,9 @@ DecodedFrameMetadata? tryDecodeFrameMetadata({
         final strs = <String, String>{};
         for (var j = 0; j < strCount; j++) {
           final name = readBoundedVarString(r, limits.maxKeyLength);
+          if (strs.containsKey(name)) {
+            return null;
+          }
           strs[name] = readBoundedVarString(
             r,
             limits.maxKeyLength,

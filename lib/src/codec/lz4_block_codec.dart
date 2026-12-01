@@ -244,6 +244,10 @@ final class Lz4BlockCodec implements ChunkCodec {
     }
 
     if (expectedRawLength == 0) {
+      // Reference LZ4 encoders emit a single 0x00 token for empty input.
+      if (input.length == 1 && input[0] == 0) {
+        return Uint8List(0);
+      }
       if (input.isNotEmpty) {
         throw const WalPackCodecException(
           'Unexpected non-empty LZ4 payload for empty raw length',

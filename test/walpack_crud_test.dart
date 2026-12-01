@@ -336,8 +336,9 @@ void main() {
         await pack.putChunk('plain', _utf8('abcdef'));
         await pack.compact();
 
+        // Read results are read-only views: mutation cannot corrupt storage.
         final slice = (await pack.readChunk('plain'))!;
-        slice[0] = 0x58; // 'X'
+        expect(() => slice[0] = 0x58, throwsUnsupportedError);
         expect(await pack.readChunk('plain'), equals(_utf8('abcdef')));
         expect((await pack.verifyIntegrity()).isValid, isTrue);
 

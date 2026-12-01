@@ -2,7 +2,7 @@ name: walpack
 description: >-
   High-performance, crash-safe, single-file binary container with chunked
   storage and append-only write-ahead log (WAL) for Dart.
-version: 0.1.0
+version: 0.2.0
 
 repository: https://github.com/pro100andrey/walpack
 issue_tracker: https://github.com/pro100andrey/walpack/issues

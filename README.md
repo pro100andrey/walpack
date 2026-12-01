@@ -1,7 +1,7 @@
 # walpack
 
 **Crash-safe, single-file binary container library for Dart.**
-Pure Dart · Zero Native/FFI · VM, AOT, Flutter, Web & WASM
+Pure Dart · No bundled native libraries · VM, AOT, Flutter, Web & WASM
 
 Built on [`pro_binary`](https://pub.dev/packages/pro_binary), `walpack` pairs an immutable chunked Base Snapshot (`WLPK` v1) with an append-only CRC32-C Write-Ahead Log (WAL) for sub-millisecond cold opens, lazy chunk reads, $O(1)$ saves, binary-search indexes, and multi-process live synchronization.
 
@@ -9,12 +9,14 @@ Built on [`pro_binary`](https://pub.dev/packages/pro_binary), `walpack` pairs an
 
 ## Why `walpack`?
 
-- **One Clean File on Disk:** Base Snapshot, sorted Base TOC + Base Index, and append-only WAL live inside a single portable `.wpk` file.
+- **One Portable Data File:** Base Snapshot, sorted Base TOC + Base Index, and append-only WAL live inside a single portable `.wpk` file (multi-process coordination adds a tiny `<file>.lock` beside it by default; see `TempDirLockStrategy` to keep the directory single-file).
 - **Instant Lazy Opens & Coalesced Reads:** Cold open skips large blobs until requested; `readChunks()` and index queries coalesce nearby reads into contiguous transfers, backed by an optional `readCacheBytes` LRU cache.
 - **$O(1)$ Crash-Safe Saves:** Commits append one scatter-gather CRC32-C-sealed frame (`crc32cCombine` + automatic rollback on partial writes + Copy-on-Write `compact()` via OS `rename()`).
 - **Native Sorted & Secondary Indexes:** Built-in $O(\log N + K)$ `keysWithPrefix()`, `keysInRange()`, `queryIntIndex()`, and `queryStringIndex()` kept live across compacted snapshots and WAL deltas.
 - **Fast Pure-Dart Codecs & Checksums:** Slicing-by-8 CRC32-C (`~1.12 GiB/s`), 32-bit stripe XXH32 (`~3.1 GiB/s`), pure-Dart LZ4 block compression (`~1.3 GiB/s` decode), plus native ZLib on `dart:io`.
-- **Multi-Process Ready:** Lock-generation tracking (`sync()`), Optimistic Concurrency Control (`expectedSeq` -> `CommitConflict`), and pluggable backends (`IoStorageBackend`, `MemoryStorageBackend`, `FaultInjectionBackend`).
+- **Multi-Process Ready:** Live change streams (`watch()`), lock-generation tracking (`sync()`), Optimistic Concurrency Control with automatic retry (`commitWithRetry`), consistent backups (`backupToFile`, `exportBytes`), and pluggable backends (`IoStorageBackend`, `MemoryStorageBackend`, `package:walpack/testing.dart`).
+
+> **Rules of thumb:** keep all handles to a file in one isolate per process; don't mutate buffers passed to `putChunk` until the future completes (read results are read-only views); enable `CompactionPolicy.auto()` in apps (compaction is manual by default).
 
 ---
 
@@ -22,7 +24,7 @@ Built on [`pro_binary`](https://pub.dev/packages/pro_binary), `walpack` pairs an
 
 ```yaml
 dependencies:
-  walpack: ^0.1.0
+  walpack: ^0.2.0
 ```
 
 ---
@@ -85,7 +87,7 @@ Measured on Linux x86_64 with `dart compile exe` — full results and tuning gui
 
 | Guide / Example | Topics Covered |
 | --- | --- |
-| [**Getting Started & Recipes**](doc/getting_started.md) | Installation, `pro_binary` chunks, secondary indexes, `sync()`, OCC, compaction |
+| [**Getting Started & Recipes**](doc/getting_started.md) | Installation, `pro_binary` chunks, secondary indexes, `watch()` / `sync()`, OCC retry, compaction, autosave, backups, Web |
 | [**Architecture & Concurrency**](doc/architecture.md) | Snapshots + WAL, read-coalescing, `IoMode`, POSIX `fcntl` & Windows locks |
 | [**Binary Format (`WLPK` v1)**](doc/format_spec.md) | Superblock, sorted TOC & Base Index, WAL `CommitFrame`, `WalPackLimits` |
 | [**Performance & Tuning**](doc/performance.md) | Full AOT benchmarks, caching, codecs, locking & memory characteristics |

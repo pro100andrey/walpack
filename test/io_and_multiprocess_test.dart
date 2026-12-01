@@ -38,8 +38,11 @@ void main() {
         await handleA.putChunk('blob/big', bigBlob, codecId: codecIdNone);
         await handleA.putChunk('meta/info', _utf8('v1'));
 
-        // Only the single .wpk file exists inside the project folder!
-        expect(tempDir.listSync().length, 1);
+        // Only the container and its adjacent default lock file exist.
+        expect(
+          tempDir.listSync().map((e) => e.uri.pathSegments.last).toSet(),
+          {'project.wpk', 'project.wpk.lock'},
+        );
 
         // Second handle in same process syncs live WAL updates and compactions
         final handleB = await WalPack.openFile(

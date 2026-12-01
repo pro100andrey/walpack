@@ -37,7 +37,7 @@ Measured with `dart compile exe` on the included benchmark suites (`benchmark/in
 | **In-memory 64 KiB LZ4 read** + CRC32-C verify | **`13.23 µs`** | Zero disk I/O |
 | **WAL 64B op append** (`MemoryStorageBackend`) | **`2.06 µs/op`** | ~485k tx/s |
 | **WAL 64B op append** (Disk, `flush: false`, `NoLockStrategy`) | **`4.50 µs/op`** | ~222k tx/s |
-| **WAL 64B op append** (Disk, `flush: false`, `TempDirLockStrategy`) | `13.95 µs/op` | ~71.7k tx/s |
+| **WAL 64B op append** (Disk, `flush: false`, `AdjacentLockStrategy`) | `13.95 µs/op` | ~71.7k tx/s |
 | **WAL 64B op append** (Disk, `flush: true` / `fsync`) | `34.4 µs/op` | Durable OS flush |
 | **Multi-handle `sync()`** (up-to-date check) | **`7.08 µs/op`** | Zero data reopen |
 | **Multi-handle `sync()`** (append + incremental tail sync) | `22.49 µs/op` | Incremental WAL seek |
@@ -58,7 +58,7 @@ dart compile exe benchmark/walpack_bench.dart -o /tmp/wpk_bench && /tmp/wpk_benc
 ## 3. Practical Tuning Levers
 
 1. **Choose `LockStrategy` deliberately:**
-   - Default `TempDirLockStrategy` protects multi-process access cleanly while keeping the project directory single-file.
+   - Default `AdjacentLockStrategy` protects multi-process access regardless of each process's environment (one `<file>.lock` next to the container). `TempDirLockStrategy` keeps the directory single-file but requires every peer to share the same `lockDirectory`.
    - Use `NoLockStrategy()` when a single isolate/process exclusively owns the container (eliminates OS `FileLock` syscalls).
 2. **Batch writes or defer `flush` when throughput dominates:**
    - Group multiple puts, deletes, and ops into one `commit((tx) { ... })` so only one `CommitFrame` header/trailer and one `flush()` are paid.
