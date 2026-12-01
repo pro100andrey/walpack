@@ -1,0 +1,233 @@
+import 'dart:typed_data';
+
+import 'package:meta/meta.dart';
+import 'package:pro_binary/pro_binary.dart';
+
+import '../errors.dart';
+import '../integrity/crc32c.dart';
+import 'constants.dart';
+import 'safe_uint64.dart';
+
+/// Decoded 64-byte header at offset `0` of every `walpack` container.
+@immutable
+final class Superblock {
+  /// Creates a [Superblock].
+  const Superblock({
+    required this.formatVersion,
+    required this.flags,
+    required this.appId,
+    required this.generation,
+    required this.tocOffset,
+    required this.tocLength,
+    required this.tocCrc32,
+    required this.walStartOffset,
+    required this.baseSeq,
+    required this.entryCount,
+  });
+
+  /// Creates an initial empty [Superblock] for a newly initialized container.
+  factory Superblock.initial({String? appId}) => Superblock(
+    formatVersion: walPackFormatVersion,
+    flags: 0,
+    appId: appId,
+    generation: 1,
+    tocOffset: superblockSize,
+    tocLength: 0,
+    tocCrc32: 0,
+    walStartOffset: superblockSize,
+    baseSeq: 0,
+    entryCount: 0,
+  );
+
+  /// Container binary format version.
+  final int formatVersion;
+
+  /// Reserved header flags.
+  final int flags;
+
+  /// Optional 4-character ASCII application identifier (`null` if unset).
+  final String? appId;
+
+  /// Monotonically incremented compaction generation (`>= 1`).
+  final int generation;
+
+  /// Byte offset where the Base TOC starts (`>= 64`, 8-byte aligned).
+  final int tocOffset;
+
+  /// Byte length of the Base TOC (`0` if snapshot has no chunks).
+  final int tocLength;
+
+  /// CRC32-C checksum of the Base TOC bytes (`0` when [tocLength] is `0`).
+  final int tocCrc32;
+
+  /// Byte offset where the Append-Only WAL tail starts
+  /// (`tocOffset + tocLength`).
+  final int walStartOffset;
+
+  /// Highest operation sequence number compacted into this snapshot.
+  final int baseSeq;
+
+  /// Number of chunk entries stored in the Base TOC.
+  final int entryCount;
+}
+
+/// Validates [appId] (either `null` or a 4-character printable ASCII string)
+/// and returns its 4-byte representation (`[0, 0, 0, 0]` for `null`).
+Uint8List encodeAppId(String? appId) {
+  if (appId == null) {
+    return Uint8List(4);
+  }
+  if (appId.length != 4) {
+    throw ArgumentError.value(
+      appId,
+      'appId',
+      'Application ID must be exactly 4 ASCII characters',
+    );
+  }
+  final out = Uint8List(4);
+  for (var i = 0; i < 4; i++) {
+    final code = appId.codeUnitAt(i);
+    if (code < 0x20 || code > 0x7E) {
+      throw ArgumentError.value(
+        appId,
+        'appId',
+        'Application ID must contain printable ASCII characters',
+      );
+    }
+    out[i] = code;
+  }
+  return out;
+}
+
+/// Encodes [superblock] into an exact 64-byte buffer with trailing CRC32-C.
+Uint8List encodeSuperblock(Superblock superblock, {BinaryWriter? writer}) {
+  final w = writer ?? BinaryWriter(initialBufferSize: superblockSize);
+  final start = w.bytesWritten;
+  final appBytes = encodeAppId(superblock.appId);
+
+  w
+    ..writeUint8(superblockMagic0)
+    ..writeUint8(superblockMagic1)
+    ..writeUint8(superblockMagic2)
+    ..writeUint8(superblockMagic3)
+    ..writeUint16(superblock.formatVersion, .little)
+    ..writeUint16(superblock.flags, .little)
+    ..writeBytes(appBytes)
+    ..writeUint32(0, .little); // reserved0
+  writeSafeUint64(w, superblock.generation);
+  writeSafeUint64(w, superblock.tocOffset);
+  w
+    ..writeUint32(superblock.tocLength, .little)
+    ..writeUint32(superblock.tocCrc32, .little);
+  writeSafeUint64(w, superblock.walStartOffset);
+  writeSafeUint64(w, superblock.baseSeq);
+  w.writeUint32(superblock.entryCount, .little);
+
+  // Compute CRC32-C over bytes [start .. start + 60).
+  final headerSlice = w.toBytes();
+  final crc = crc32c(headerSlice, start, start + 60);
+  w.writeUint32(crc, .little);
+
+  final out = Uint8List(superblockSize)
+    ..setRange(0, superblockSize, w.toBytes(), start);
+  if (writer == null) {
+    w.reset();
+  }
+  return out;
+}
+
+/// Decodes and validates a 64-byte [bytes] superblock.
+///
+/// Throws [WalPackCorruptException] on invalid magic, checksum mismatch, or
+/// invalid structural invariants. Throws [WalPackUnsupportedVersionException]
+/// if `formatVersion > walPackFormatVersion`.
+Superblock decodeSuperblock(Uint8List bytes) {
+  if (bytes.length < superblockSize) {
+    throw WalPackCorruptException(
+      'Truncated superblock: expected $superblockSize bytes, '
+      'got ${bytes.length}',
+    );
+  }
+
+  final r = BinaryReader(bytes);
+  final m0 = r.readUint8();
+  final m1 = r.readUint8();
+  final m2 = r.readUint8();
+  final m3 = r.readUint8();
+  if (m0 != superblockMagic0 ||
+      m1 != superblockMagic1 ||
+      m2 != superblockMagic2 ||
+      m3 != superblockMagic3) {
+    throw const WalPackCorruptException(
+      'Invalid walpack superblock magic bytes',
+    );
+  }
+
+  final formatVersion = r.readUint16(.little);
+  if (formatVersion == 0 || formatVersion > walPackFormatVersion) {
+    throw WalPackUnsupportedVersionException(
+      formatVersion,
+      walPackFormatVersion,
+    );
+  }
+
+  final flags = r.readUint16(.little);
+  final a0 = r.readUint8();
+  final a1 = r.readUint8();
+  final a2 = r.readUint8();
+  final a3 = r.readUint8();
+  r.skip(4); // reserved0
+  final generation = readSafeUint64(r);
+  final tocOffset = readSafeUint64(r);
+  final tocLength = r.readUint32(.little);
+  final tocCrc32 = r.readUint32(.little);
+  final walStartOffset = readSafeUint64(r);
+  final baseSeq = readSafeUint64(r);
+  final entryCount = r.readUint32(.little);
+  final storedCrc = r.readUint32(.little);
+
+  final computedCrc = crc32c(bytes, 0, 60);
+  if (storedCrc != computedCrc) {
+    throw WalPackCorruptException(
+      'Superblock CRC32-C mismatch: stored=0x${storedCrc.toRadixString(16)}, '
+      'computed=0x${computedCrc.toRadixString(16)}',
+    );
+  }
+
+  if (generation < 1) {
+    throw WalPackCorruptException(
+      'Invalid superblock generation: $generation',
+    );
+  }
+  if (tocOffset < superblockSize || (tocOffset & 7) != 0) {
+    throw WalPackCorruptException(
+      'Invalid superblock tocOffset: $tocOffset',
+    );
+  }
+  if (walStartOffset != tocOffset + tocLength) {
+    throw WalPackCorruptException(
+      'Superblock walStartOffset ($walStartOffset) != '
+      'tocOffset ($tocOffset) + tocLength ($tocLength)',
+    );
+  }
+
+  final String? appId;
+  if (a0 == 0 && a1 == 0 && a2 == 0 && a3 == 0) {
+    appId = null;
+  } else {
+    appId = String.fromCharCodes([a0, a1, a2, a3]);
+  }
+
+  return Superblock(
+    formatVersion: formatVersion,
+    flags: flags,
+    appId: appId,
+    generation: generation,
+    tocOffset: tocOffset,
+    tocLength: tocLength,
+    tocCrc32: tocCrc32,
+    walStartOffset: walStartOffset,
+    baseSeq: baseSeq,
+    entryCount: entryCount,
+  );
+}

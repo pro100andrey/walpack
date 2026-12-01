@@ -1,0 +1,113 @@
+import 'package:meta/meta.dart';
+
+import '../format/wal_frame.dart';
+
+/// Outcome returned by `WalPack.commit()`.
+@immutable
+sealed class CommitResult {
+  /// Creates a [CommitResult].
+  const CommitResult();
+}
+
+/// Returned when the transaction was atomically persisted into the WAL tail.
+final class CommitCommitted extends CommitResult {
+  /// Creates a [CommitCommitted] result.
+  const CommitCommitted({
+    required this.seq,
+    required this.frameBytes,
+    required this.frame,
+  });
+
+  /// Newly assigned monotonic transaction sequence number.
+  final int seq;
+
+  /// Number of bytes appended to the WAL tail for this transaction.
+  final int frameBytes;
+
+  /// Indexed frame metadata for the committed transaction.
+  final WalFrame frame;
+}
+
+/// Returned when a commit builder queued no puts, deletes, or ops.
+final class CommitNoOp extends CommitResult {
+  /// Creates a [CommitNoOp] result.
+  const CommitNoOp({required this.seq});
+
+  /// Current sequence number (unchanged).
+  final int seq;
+}
+
+/// Returned when `expectedSeq` did not match the latest sequence on storage due
+/// to a concurrent writer or compaction.
+final class CommitConflict extends CommitResult {
+  /// Creates a [CommitConflict] result.
+  const CommitConflict({
+    required this.expectedSeq,
+    required this.actualSeq,
+    required this.missingFrames,
+    required this.wasCompacted,
+  });
+
+  /// Sequence number the caller expected to commit on top of.
+  final int expectedSeq;
+
+  /// Actual latest sequence number currently on storage (now synced into the
+  /// local handle).
+  final int actualSeq;
+
+  /// New WAL frames committed by external writers since [expectedSeq] (empty if
+  /// [wasCompacted] is `true`).
+  final List<WalFrame> missingFrames;
+
+  /// `true` if an external process ran `compact()` while this handle lagged.
+  final bool wasCompacted;
+}
+
+/// Outcome returned by `WalPack.sync()`.
+@immutable
+sealed class SyncResult {
+  /// Creates a [SyncResult].
+  const SyncResult();
+}
+
+/// Returned when the container handle is already up to date with storage.
+final class SyncUpToDate extends SyncResult {
+  /// Creates a [SyncUpToDate] result.
+  const SyncUpToDate({required this.seq});
+
+  /// Current sequence number.
+  final int seq;
+}
+
+/// Returned when external appends were incrementally applied from the WAL tail
+/// without reloading the snapshot.
+final class SyncAppended extends SyncResult {
+  /// Creates a [SyncAppended] result.
+  const SyncAppended({
+    required this.fromSeq,
+    required this.toSeq,
+    required this.frames,
+  });
+
+  /// Previous local sequence number before synchronization.
+  final int fromSeq;
+
+  /// Updated sequence number after applying [frames].
+  final int toSeq;
+
+  /// New WAL frames appended since [fromSeq].
+  final List<WalFrame> frames;
+}
+
+/// Returned when an external process replaced the container via compaction,
+/// causing this handle to reload the new Base Snapshot cleanly.
+final class SyncCompacted extends SyncResult {
+  /// Creates a [SyncCompacted] result.
+  const SyncCompacted({required this.generation, required this.seq});
+
+  /// New compaction generation loaded from storage.
+  final int generation;
+
+  /// Latest sequence number after reloading.
+  final int seq;
+}

@@ -1,0 +1,208 @@
+import 'dart:typed_data';
+
+import 'package:test/test.dart';
+import 'package:walpack/src/format/constants.dart';
+import 'package:walpack/src/format/safe_uint64.dart';
+import 'package:walpack/src/format/superblock.dart';
+import 'package:walpack/src/format/toc.dart';
+import 'package:walpack/src/format/wal_frame.dart';
+import 'package:walpack/walpack.dart';
+
+void main() {
+  group('Safe 64-bit integer serialization', () {
+    test('preserves boundary uint64 values', () {
+      final values = [
+        0,
+        1,
+        255,
+        0xFFFFFFFF,
+        0x100000000,
+        9007199254740991, // max safe JS int (2^53 - 1)
+      ];
+      final w = BinaryWriter();
+      for (final v in values) {
+        writeSafeUint64(w, v);
+      }
+      final r = BinaryReader(w.takeBytes());
+      for (final expected in values) {
+        expect(readSafeUint64(r), equals(expected));
+      }
+    });
+  });
+
+  group('Superblock', () {
+    test('roundtrips 64-byte header and detects corruption/mismatch', () {
+      const sb = Superblock(
+        formatVersion: walPackFormatVersion,
+        flags: 7,
+        appId: 'PICO',
+        generation: 12,
+        tocOffset: 4096,
+        tocLength: 512,
+        tocCrc32: 0xAABBCCDD,
+        walStartOffset: 4608,
+        baseSeq: 999,
+        entryCount: 15,
+      );
+
+      final encoded = encodeSuperblock(sb);
+      expect(encoded.length, superblockSize);
+
+      final decoded = decodeSuperblock(encoded);
+      expect(decoded.formatVersion, sb.formatVersion);
+      expect(decoded.flags, sb.flags);
+      expect(decoded.appId, 'PICO');
+      expect(decoded.generation, 12);
+      expect(decoded.tocOffset, 4096);
+      expect(decoded.tocLength, 512);
+      expect(decoded.tocCrc32, 0xAABBCCDD);
+      expect(decoded.walStartOffset, 4608);
+      expect(decoded.baseSeq, 999);
+      expect(decoded.entryCount, 15);
+
+      // Corrupt CRC
+      final badCrc = Uint8List.fromList(encoded)..[20] ^= 0x01;
+      expect(
+        () => decodeSuperblock(badCrc),
+        throwsA(isA<WalPackCorruptException>()),
+      );
+
+      // Corrupt magic
+      final badMagic = Uint8List.fromList(encoded)..[0] = 0x00;
+      expect(
+        () => decodeSuperblock(badMagic),
+        throwsA(isA<WalPackCorruptException>()),
+      );
+
+      // Invalid appId length
+      expect(() => encodeAppId('TOOLONG'), throwsArgumentError);
+    });
+  });
+
+  group('Base TOC', () {
+    test('roundtrips multiple ChunkMeta records accurately', () {
+      final entries = [
+        const ChunkMeta(
+          key: 'meta/manifest',
+          kind: chunkKindData,
+          codecId: codecIdNone,
+          flags: 1,
+          offset: 64,
+          storedLength: 128,
+          rawLength: 128,
+          payloadCrc32: 0x11223344,
+          contentHash: ContentHash(10, 20),
+          isInWal: false,
+        ),
+        const ChunkMeta(
+          key: 'page/главная_🎨',
+          kind: chunkKindBlob,
+          codecId: codecIdLz4,
+          flags: 0xFFFF,
+          offset: 1024,
+          storedLength: 2048,
+          rawLength: 16384,
+          payloadCrc32: 0x99887766,
+          contentHash: ContentHash(0xDEADBEEF, 0xCAFEBABE),
+          isInWal: false,
+        ),
+      ];
+
+      final bytes = encodeToc(entries);
+      final restored = decodeToc(bytes, entries.length);
+      expect(restored.length, 2);
+      expect(restored[0].key, 'meta/manifest');
+      expect(restored[1].key, 'page/главная_🎨');
+      expect(
+        restored[1].contentHash,
+        const ContentHash(0xDEADBEEF, 0xCAFEBABE),
+      );
+      expect(restored[1].rawLength, 16384);
+    });
+  });
+
+  group('WAL CommitFrame scatter-gather encoding', () {
+    test('produces contiguous CRC-valid frame matching metadata offsets', () {
+      final pool = BinaryWriterPool();
+      final opBytes = Uint8List.fromList([1, 2, 3, 4, 5]);
+      final blobBytes = Uint8List.fromList(
+        List<int>.generate(5000, (i) => i & 0xFF),
+      );
+
+      final encoded = buildCommitFrameSegments(
+        seq: 42,
+        fileOffset: 64,
+        ops: [
+          PendingOpWrite(
+            opType: 7,
+            flags: 2,
+            codecId: codecIdNone,
+            rawLength: opBytes.length,
+            storedBytes: opBytes,
+          ),
+        ],
+        puts: [
+          PendingChunkPut(
+            key: 'asset/blob1',
+            kind: chunkKindBlob,
+            codecId: codecIdNone,
+            flags: 0,
+            rawLength: blobBytes.length,
+            payloadCrc32: crc32c(blobBytes),
+            contentHash: ContentHash.compute(blobBytes),
+            storedBytes: blobBytes,
+          ),
+        ],
+        deletes: const ['old/chunk'],
+        writerPool: pool,
+      );
+
+      final flat = Uint8List(encoded.totalBytes);
+      var pos = 0;
+      for (final seg in encoded.segments) {
+        flat.setRange(pos, pos + seg.length, seg);
+        pos += seg.length;
+      }
+      expect(pos, encoded.totalBytes);
+
+      final header = tryParseFrameHeader(
+        Uint8List.sublistView(flat, 0, frameHeaderSize),
+      );
+      expect(header, isNotNull);
+      expect(header!.seq, 42);
+
+      final trailerCrc = tryReadTrailerPayloadCrc(
+        Uint8List.sublistView(flat, flat.length - frameTrailerSize),
+      );
+      final computedPayloadCrc = crc32c(
+        flat,
+        frameHeaderSize,
+        frameHeaderSize + header.payloadLen,
+      );
+      expect(trailerCrc, equals(computedPayloadCrc));
+
+      // Verify offsets in ChunkMeta and WalOpMeta match the raw byte slices.
+      final opMeta = encoded.frame.ops.single;
+      final opLocalOffset = opMeta.fileOffset - 64;
+      expect(
+        Uint8List.sublistView(
+          flat,
+          opLocalOffset,
+          opLocalOffset + opMeta.storedLength,
+        ),
+        equals(opBytes),
+      );
+
+      final chunkMeta = encoded.frame.putChunks.single;
+      final chunkLocalOffset = chunkMeta.offset - 64;
+      expect(
+        Uint8List.sublistView(
+          flat,
+          chunkLocalOffset,
+          chunkLocalOffset + chunkMeta.storedLength,
+        ),
+        equals(blobBytes),
+      );
+    });
+  });
+}

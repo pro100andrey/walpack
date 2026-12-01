@@ -1,0 +1,207 @@
+import 'dart:convert';
+import 'dart:math';
+import 'dart:typed_data';
+
+import 'package:test/test.dart';
+import 'package:walpack/walpack.dart';
+
+Uint8List _utf8(String text) => Uint8List.fromList(utf8.encode(text));
+
+void main() {
+  group('WalPack CRUD, Codecs, Ops & OCC', () {
+    test('roundtrips typed chunks, blobs, ops, and reopens cleanly', () async {
+      final backend = MemoryStorageBackend();
+      final pack = await WalPack.open(
+        backend: backend,
+        options: const WalPackOptions(appId: 'PICO'),
+      );
+
+      expect(pack.appId, 'PICO');
+      expect(pack.generation, 1);
+      expect(pack.lastSeq, 0);
+      expect(pack.chunkCount, 0);
+
+      // Empty commit yields CommitNoOp
+      final noop = await pack.commit((tx) {});
+      expect(noop, isA<CommitNoOp>());
+      expect(pack.lastSeq, 0);
+
+      // Commit structured pro_binary chunk + blob + WAL op
+      final repetitive = _utf8('FrameNode(x=10,y=20,w=100,h=40)\n' * 100);
+      final res = await pack.commit((tx) {
+        tx
+          ..putChunkWith('page/home', (w) {
+            w
+              ..writeVarUint(2)
+              ..writeVarString('Button')
+              ..writeFloat64(12.5);
+          }, codecId: codecIdNone)
+          ..putChunk('page/large_text', repetitive, codecId: codecIdLz4)
+          ..appendOpWith(
+            opType: 101,
+            encode: (w) => w
+              ..writeVarString('setProp')
+              ..writeInt32(-42),
+          );
+        expect(tx.containsKey('page/home'), isTrue);
+        expect(
+          tx.putBlobIfAbsent('asset/logo', Uint8List.fromList([1, 2, 3])),
+          isTrue,
+        );
+        expect(
+          tx.putBlobIfAbsent('asset/logo', Uint8List.fromList([4, 5, 6])),
+          isFalse,
+        );
+      });
+
+      expect(res, isA<CommitCommitted>());
+      expect(pack.lastSeq, 1);
+      expect(pack.chunkCount, 3);
+
+      // Compressed chunk actually shrunk using LZ4
+      final largeMeta = pack.chunkMeta('page/large_text')!;
+      expect(largeMeta.codecId, codecIdLz4);
+      expect(largeMeta.storedLength, lessThan(largeMeta.rawLength));
+
+      // Typed read via pro_binary
+      final pageTuple = await pack.readChunkWith('page/home', (r) {
+        final count = r.readVarUint();
+        final name = r.readVarString();
+        final width = r.readFloat64();
+        return (count: count, name: name, width: width);
+      });
+      expect(pageTuple, (count: 2, name: 'Button', width: 12.5));
+
+      expect(await pack.readChunk('page/large_text'), equals(repetitive));
+      expect(await pack.readChunk('asset/logo'), equals([1, 2, 3]));
+      expect(await pack.readChunk('missing'), isNull);
+
+      final ops = await pack.readOps();
+      expect(ops.length, 1);
+      expect(ops.single.seq, 1);
+      expect(ops.single.opType, 101);
+
+      final verify = await pack.verifyIntegrity();
+      expect(verify.isValid, isTrue);
+      expect(verify.verifiedChunks, 3);
+      expect(verify.verifiedWalFrames, 1);
+
+      final snapshotBytes = backend.toBytes();
+      await pack.close();
+      expect(pack.isClosed, isTrue);
+      await expectLater(
+        () => pack.readChunk('page/home'),
+        throwsA(isA<WalPackClosedException>()),
+      );
+
+      // Reopen from raw serialized bytes
+      final reopened = await WalPack.inMemory(
+        initialBytes: snapshotBytes,
+        options: const WalPackOptions(expectedAppId: 'PICO'),
+      );
+      expect(reopened.lastSeq, 1);
+      expect(await reopened.readChunk('page/large_text'), equals(repetitive));
+      expect((await reopened.verifyIntegrity()).isValid, isTrue);
+      await reopened.close();
+    });
+
+    test(
+      'automatically falls back to none when compression does not shrink',
+      () async {
+        final rng = Random(1234);
+        final randomBytes = Uint8List.fromList(
+          List<int>.generate(4096, (_) => rng.nextInt(256)),
+        );
+        final pack = await WalPack.inMemory();
+        await pack.putChunk('blob/random', randomBytes);
+        expect(pack.chunkMeta('blob/random')!.codecId, codecIdNone);
+        expect(await pack.readChunk('blob/random'), equals(randomBytes));
+        await pack.close();
+      },
+    );
+
+    test('supports ZLib codec on native and custom codecs cleanly', () async {
+      final pack = await WalPack.inMemory();
+      final payload = _utf8('{"nodes":[' * 120);
+      await pack.putChunk('doc/zlib', payload, codecId: codecIdZlib);
+      final meta = pack.chunkMeta('doc/zlib')!;
+      expect(meta.codecId, codecIdZlib);
+      expect(meta.storedLength, lessThan(payload.length));
+      expect(await pack.readChunk('doc/zlib'), equals(payload));
+      await pack.close();
+    });
+
+    test(
+      'handles deletes, overwrites, OCC conflicts, and appId checks',
+      () async {
+        final pack = await WalPack.inMemory(
+          options: const WalPackOptions(appId: 'TEST'),
+        );
+
+        await pack.putChunk('a', _utf8('v1'));
+        await pack.putChunk('b', _utf8('v1'));
+        await pack.commit((tx) {
+          tx
+            ..putChunk('a', _utf8('v2'))
+            ..deleteChunk('b')
+            ..appendOp(opType: 1, payload: Uint8List.fromList([9]));
+        });
+
+        expect(pack.lastSeq, 3);
+        expect(await pack.readChunk('a'), equals(_utf8('v2')));
+        expect(await pack.readChunk('b'), isNull);
+        expect(pack.containsChunk('b'), isFalse);
+
+        // Optimistic concurrency conflict detection
+        final conflict = await pack.appendOp(
+          opType: 2,
+          payload: Uint8List.fromList([7]),
+          expectedSeq: 1,
+        );
+        expect(conflict, isA<CommitConflict>());
+        final c = conflict as CommitConflict;
+        expect(c.expectedSeq, 1);
+        expect(c.actualSeq, 3);
+        expect(c.missingFrames.length, 2);
+        expect(c.wasCompacted, isFalse);
+
+        await pack.close();
+
+        // Wrong expectedAppId throws typed error
+        final backend = MemoryStorageBackend();
+        final seed = await WalPack.open(
+          backend: backend,
+          options: const WalPackOptions(appId: 'ABCD'),
+        );
+        await seed.close();
+
+        await expectLater(
+          () => WalPack.open(
+            backend: MemoryStorageBackend.fromBytes(backend.toBytes()),
+            options: const WalPackOptions(expectedAppId: 'WXYZ'),
+          ),
+          throwsA(isA<WalPackAppIdMismatchException>()),
+        );
+      },
+    );
+
+    test('readOnly mode forbids mutations', () async {
+      final base = await WalPack.inMemory();
+      await base.putChunk('k', _utf8('val'));
+      final bytes = (base.backend as MemoryStorageBackend).toBytes();
+      await base.close();
+
+      final ro = await WalPack.inMemory(
+        initialBytes: bytes,
+        options: const WalPackOptions(readOnly: true),
+      );
+      expect(await ro.readChunk('k'), equals(_utf8('val')));
+      await expectLater(
+        () => ro.putChunk('k2', _utf8('v2')),
+        throwsA(isA<WalPackReadOnlyException>()),
+      );
+      await expectLater(ro.compact, throwsA(isA<WalPackReadOnlyException>()));
+      await ro.close();
+    });
+  });
+}

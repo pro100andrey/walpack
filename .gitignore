@@ -1,0 +1,30 @@
+# Files and directories created by pub
+.dart_tool/
+.packages
+build/
+pubspec.lock
+
+# Generated documentation
+doc/api/
+
+# Environment variables
+.env*
+
+# Compiled JS / WASM artifacts
+*.dart.js
+*.info.json
+*.js
+*.js_
+*.js.deps
+*.js.map
+*.wasm
+*.mjs
+
+# Coverage
+coverage/
+test/.test_coverage.dart
+*.lcov
+
+# Container test / scratch files
+*.wpk
+*.tmp

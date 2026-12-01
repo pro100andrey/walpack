@@ -1,0 +1,37 @@
+name: walpack
+description: >-
+  High-performance, crash-safe, single-file binary container with chunked
+  storage and append-only write-ahead log (WAL) for Dart.
+version: 0.1.0
+
+repository: https://github.com/pro100andrey/walpack
+issue_tracker: https://github.com/pro100andrey/walpack/issues
+homepage: https://github.com/pro100andrey/walpack
+documentation: https://github.com/pro100andrey/walpack/blob/main/README.md
+
+platforms:
+  android:
+  ios:
+  linux:
+  macos:
+  web:
+  windows:
+
+topics:
+  - storage
+  - binary
+  - wal
+  - container
+  - database
+
+environment:
+  sdk: ^3.11.0
+
+dependencies:
+  meta: ^1.18.0
+  pro_binary: ^6.1.1
+
+dev_dependencies:
+  benchmark_harness: ^2.4.0
+  pro_lints: ^6.2.0
+  test: ^1.33.0
