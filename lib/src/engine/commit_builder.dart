@@ -7,9 +7,33 @@ import '../codec/chunk_codec.dart';
 import '../format/constants.dart';
 import '../format/limits.dart';
 import '../format/secondary_index.dart';
+import '../format/toc.dart';
 import '../format/wal_frame.dart';
 import '../integrity/content_hash.dart';
 import '../integrity/crc32c.dart';
+import 'index_store.dart' show prefixUpperBound;
+
+/// Returns live committed keys within a range, in sorted order.
+typedef LiveKeyRangeLookup =
+    List<String> Function({
+      String? start,
+      String? end,
+      bool includeStart,
+      bool includeEnd,
+    });
+
+bool _sameMap<V>(Map<String, V> current, Map<String, V>? requested) {
+  final other = requested ?? const {};
+  if (current.length != other.length) {
+    return false;
+  }
+  for (final entry in current.entries) {
+    if (!other.containsKey(entry.key) || other[entry.key] != entry.value) {
+      return false;
+    }
+  }
+  return true;
+}
 
 /// Runs a builder [callback] that must complete synchronously.
 ///
@@ -172,11 +196,17 @@ final class CommitBuilder {
     required BinaryWriterPool writerPool,
     required bool Function(String key) existingKeyLookup,
     WalPackLimits limits = const WalPackLimits.standard(),
+    ChunkMeta? Function(String key)? existingMetaLookup,
+    ChunkIndexData Function(String key)? existingIndexLookup,
+    LiveKeyRangeLookup? liveKeysInRange,
   }) : _codecs = codecs,
        _defaultCodecId = defaultCodecId,
        _minCompressBytes = minCompressBytes,
        _writerPool = writerPool,
        _existingKeyLookup = existingKeyLookup,
+       _existingMetaLookup = existingMetaLookup,
+       _existingIndexLookup = existingIndexLookup,
+       _liveKeysInRange = liveKeysInRange,
        _limits = limits;
 
   final CodecRegistry _codecs;
@@ -184,6 +214,9 @@ final class CommitBuilder {
   final int _minCompressBytes;
   final BinaryWriterPool _writerPool;
   final bool Function(String key) _existingKeyLookup;
+  final ChunkMeta? Function(String key)? _existingMetaLookup;
+  final ChunkIndexData Function(String key)? _existingIndexLookup;
+  final LiveKeyRangeLookup? _liveKeysInRange;
   final WalPackLimits _limits;
 
   final Map<String, PendingChunkPut> _puts = {};
@@ -237,7 +270,13 @@ final class CommitBuilder {
   /// and `data.length >= minCompressBytes`, the chunk is compressed and stored
   /// compressed only if doing so strictly shrinks the payload; otherwise it
   /// falls back automatically to `codecIdNone`.
-  void putChunk(
+  ///
+  /// With [skipIfUnchanged], nothing is queued (and `false` is returned) when
+  /// the committed chunk already has identical content (`rawLength` and the
+  /// 64-bit `contentHash`), `kind`, `flags`, and secondary index values, and
+  /// [key] was not touched earlier in this transaction. Useful for autosave.
+  /// Returns `true` if the put was queued.
+  bool putChunk(
     String key,
     Uint8List data, {
     int? codecId,
@@ -245,8 +284,20 @@ final class CommitBuilder {
     int flags = 0,
     Map<String, int>? intIndexes,
     Map<String, String>? stringIndexes,
+    bool skipIfUnchanged = false,
   }) {
     _ensureMutable();
+    if (skipIfUnchanged &&
+        _isUnchanged(
+          key: key,
+          data: data,
+          kind: kind,
+          flags: flags,
+          intIndexes: intIndexes,
+          stringIndexes: stringIndexes,
+        )) {
+      return false;
+    }
     final entry = _encodeChunkPut(
       key: key,
       data: data,
@@ -262,6 +313,33 @@ final class CommitBuilder {
     );
     _deletes.remove(key);
     _puts[key] = entry;
+    return true;
+  }
+
+  bool _isUnchanged({
+    required String key,
+    required Uint8List data,
+    required int kind,
+    required int flags,
+    required Map<String, int>? intIndexes,
+    required Map<String, String>? stringIndexes,
+  }) {
+    if (_puts.containsKey(key) || _deletes.contains(key)) {
+      return false;
+    }
+    final existing = _existingMetaLookup?.call(key);
+    if (existing == null ||
+        existing.rawLength != data.length ||
+        existing.kind != kind ||
+        existing.flags != flags) {
+      return false;
+    }
+    final indexData = _existingIndexLookup?.call(key) ?? ChunkIndexData.empty;
+    if (!_sameMap(indexData.intIndexes, intIndexes) ||
+        !_sameMap(indexData.stringIndexes, stringIndexes)) {
+      return false;
+    }
+    return existing.contentHash == ContentHash.compute(data);
   }
 
   /// Encodes chunk [key] directly via a pooled `pro_binary` [BinaryWriter] and
@@ -324,6 +402,10 @@ final class CommitBuilder {
   }
 
   /// Marks chunk [key] for deletion in this transaction.
+  ///
+  /// Deleting a key that does not exist (and was not put earlier in this
+  /// transaction) queues nothing, so a transaction made only of such deletes
+  /// returns `CommitNoOp` without writing a frame.
   void deleteChunk(String key) {
     _ensureMutable();
     if (key.isEmpty || key.length > _limits.maxKeyLength) {
@@ -334,7 +416,95 @@ final class CommitBuilder {
       );
     }
     _puts.remove(key);
-    _deletes.add(key);
+    if (_existingKeyLookup(key)) {
+      _deletes.add(key);
+    }
+  }
+
+  /// Deletes every live chunk whose key starts with [prefix] (an empty
+  /// prefix deletes everything), including chunks put earlier in this
+  /// transaction. Atomic with the rest of the transaction, so no key created
+  /// concurrently by another process can slip between lookup and delete.
+  ///
+  /// Returns the number of keys removed.
+  int deletePrefix(String prefix) {
+    _ensureMutable();
+    final end = prefix.isEmpty ? null : prefixUpperBound(prefix);
+    return _deleteMatching(
+      start: prefix.isEmpty ? null : prefix,
+      end: end,
+      includeStart: true,
+      includeEnd: false,
+      pendingMatches: (key) => key.startsWith(prefix),
+    );
+  }
+
+  /// Deletes every live chunk whose key lies in `[start, end)` (inclusiveness
+  /// configurable; `null` bounds are open), including chunks put earlier in
+  /// this transaction.
+  ///
+  /// Returns the number of keys removed.
+  int deleteRange({
+    String? start,
+    String? end,
+    bool includeStart = true,
+    bool includeEnd = false,
+  }) {
+    _ensureMutable();
+    return _deleteMatching(
+      start: start,
+      end: end,
+      includeStart: includeStart,
+      includeEnd: includeEnd,
+      pendingMatches: (key) {
+        if (start != null) {
+          final c = key.compareTo(start);
+          if (c < 0 || (c == 0 && !includeStart)) {
+            return false;
+          }
+        }
+        if (end != null) {
+          final c = key.compareTo(end);
+          if (c > 0 || (c == 0 && !includeEnd)) {
+            return false;
+          }
+        }
+        return true;
+      },
+    );
+  }
+
+  int _deleteMatching({
+    required String? start,
+    required String? end,
+    required bool includeStart,
+    required bool includeEnd,
+    required bool Function(String key) pendingMatches,
+  }) {
+    final lookup = _liveKeysInRange;
+    if (lookup == null) {
+      throw StateError('Range deletes require a WalPack-bound CommitBuilder');
+    }
+    var removed = 0;
+    for (final key in lookup(
+      start: start,
+      end: end,
+      includeStart: includeStart,
+      includeEnd: includeEnd,
+    )) {
+      if (_deletes.add(key)) {
+        _puts.remove(key);
+        removed++;
+      }
+    }
+    final pendingKeys = _puts.keys.where(pendingMatches).toList();
+    for (final key in pendingKeys) {
+      _puts.remove(key);
+      if (!_existingKeyLookup(key)) {
+        removed++;
+      }
+    }
+    return removed;
   }
 
   /// Appends an ordered WAL delta operation with arbitrary binary [payload].

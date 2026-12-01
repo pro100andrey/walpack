@@ -176,7 +176,7 @@ Superblock decodeSuperblock(Uint8List bytes) {
       m2 != superblockMagic2 ||
       m3 != superblockMagic3) {
     throw const WalPackCorruptException(
-      'Invalid walpack superblock magic bytes',
+      'Not a walpack container (invalid superblock magic bytes)',
     );
   }
 

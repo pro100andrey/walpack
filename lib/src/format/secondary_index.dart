@@ -1,3 +1,4 @@
+import 'dart:collection' show UnmodifiableMapView;
 import 'dart:typed_data';
 
 import 'package:meta/meta.dart';
@@ -150,8 +151,8 @@ DecodedBaseIndex decodeBaseIndex(
   final tocCount = tocEntries.length;
   final intIndexes = <String, ({List<int> values, List<String> keys})>{};
   final stringIndexes = <String, ({List<String> values, List<String> keys})>{};
-  final chunkInts = <int, Map<String, int>>{};
-  final chunkStrings = <int, Map<String, String>>{};
+  final chunkInts = List<Map<String, int>?>.filled(tocCount, null);
+  final chunkStrings = List<Map<String, String>?>.filled(tocCount, null);
 
   try {
     final intCount = r.readVarUint();
@@ -284,14 +285,19 @@ DecodedBaseIndex decodeBaseIndex(
   }
 
   final chunkIndexes = <String, ChunkIndexData>{};
-  final ordinals = <int>{...chunkInts.keys, ...chunkStrings.keys};
-  for (final ord in ordinals) {
-    final key = tocEntries[ord].key;
-    chunkIndexes[key] = ChunkIndexData(
-      intIndexes: Map<String, int>.unmodifiable(chunkInts[ord] ?? const {}),
-      stringIndexes: Map<String, String>.unmodifiable(
-        chunkStrings[ord] ?? const {},
-      ),
+  for (var ord = 0; ord < tocCount; ord++) {
+    final ints = chunkInts[ord];
+    final strs = chunkStrings[ord];
+    if (ints == null && strs == null) {
+      continue;
+    }
+    chunkIndexes[tocEntries[ord].key] = ChunkIndexData(
+      intIndexes: ints == null
+          ? const {}
+          : UnmodifiableMapView<String, int>(ints),
+      stringIndexes: strs == null
+          ? const {}
+          : UnmodifiableMapView<String, String>(strs),
     );
   }
 

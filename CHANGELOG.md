@@ -48,6 +48,43 @@ Audit fixes. Several items change behavior; see **Breaking**.
 - `WalPack.inMemory` closes its backend when opening fails; ownership rules
   for `WalPack.open` are documented.
 
+Performance:
+
+- Secondary and primary-key indexes merge their overlay geometrically:
+  bulk inserts and WAL replay are amortized O(1) per key instead of
+  O(N / 256) (e.g. 200k indexed puts: 49.8 s -> 5.2 s; single indexed commit
+  on a 205k base: 219 us -> 26 us).
+- `decodeBaseIndex` avoids per-chunk map copies (~2.4x faster cold open of
+  indexed snapshots).
+- Compaction batches small pass-through chunks into coalesced reads and
+  vectored writes while keeping key order and byte-identical output (~4x
+  faster for 200k small chunks).
+
+New APIs:
+
+- `WalPack.watch()` stream of external changes; `commitWithRetry(read,
+  write)` optimistic read-modify-write with `WalPackConflictException`.
+- `copyTo(StorageBackend)`, `exportBytes()`, and `backupToFile(path)`
+  (`walpack_io`) for consistent copies of a live container.
+- `CommitBuilder.deletePrefix` / `deleteRange`; `putChunk(skipIfUnchanged:)`;
+  `startAfter` pagination for `keysWithPrefix` / `readPrefix`.
+- `WalPackOptions.lockTimeout` (and `timeout:` on the file lock strategies).
+- `package:walpack/testing.dart` with `SharedMemoryStorage` for multi-handle
+  tests without files.
+
+Behavior changes:
+
+- Read results (`readChunk`, `readChunks`, `readPrefix`, `readChunkRaw`,
+  `readOps`) are always read-only views.
+- Deleting an absent key queues nothing (`CommitNoOp` when nothing else is
+  queued).
+- Synchronous accessors (`containsChunk`, `chunkMeta`, `chunkKeys`, `chunks`,
+  `chunkCount`, index names, `stats`) throw `WalPackClosedException` after
+  `close()`.
+- `WalPackCorruptException` carries the file `path` when opened via
+  `openFile`; `WalPackAppIdMismatchException.actual` is `null` (printed as
+  `(none)`) for containers without an app id.
+
 ## 0.1.0
 
 - Initial release of `walpack`: single-file binary container (`WLPK` v1) with

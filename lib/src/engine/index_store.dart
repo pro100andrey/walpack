@@ -2,6 +2,14 @@ import '../format/secondary_index.dart';
 
 const _mergeThreshold = 256;
 
+/// Mutation-path merge trigger: grows with the base so bulk inserts cost
+/// amortized O(1) per key instead of O(N / 256). Queries still merge once the
+/// overlay exceeds [_mergeThreshold], so read cost stays bounded.
+int _putThreshold(int baseLen) {
+  final scaled = baseLen >> 2;
+  return scaled > _mergeThreshold ? scaled : _mergeThreshold;
+}
+
 /// Returns the smallest index `i` in `0..list.length` such that `list[i]` is
 /// not less than [target] under [compare].
 int _lowerBound<T>(List<T> list, T target, int Function(T a, T b) compare) {
@@ -87,7 +95,8 @@ final class SortedKeyIndex {
     }
     _deletedKeys.remove(key);
     _pendingAdded.add(key);
-    if (_pendingAdded.length + _deletedKeys.length >= _mergeThreshold) {
+    if (_pendingAdded.length + _deletedKeys.length >=
+        _putThreshold(_baseKeys.length)) {
       _compactPending();
     }
   }
@@ -97,7 +106,8 @@ final class SortedKeyIndex {
     _pendingAdded.remove(key);
     if (_indexInBase(key) >= 0) {
       _deletedKeys.add(key);
-      if (_pendingAdded.length + _deletedKeys.length >= _mergeThreshold) {
+      if (_pendingAdded.length + _deletedKeys.length >=
+          _putThreshold(_baseKeys.length)) {
         _compactPending();
       }
     }
@@ -154,7 +164,7 @@ final class SortedKeyIndex {
     if (prefix.isEmpty) {
       return keysInRange(limit: limit);
     }
-    final end = _prefixUpperBound(prefix);
+    final end = prefixUpperBound(prefix);
     return keysInRange(
       start: prefix,
       end: end,
@@ -173,6 +183,9 @@ final class SortedKeyIndex {
   }) {
     if (limit != null && limit <= 0) {
       return const [];
+    }
+    if (_pendingAdded.length + _deletedKeys.length >= _mergeThreshold) {
+      _compactPending();
     }
 
     var baseStart = 0;
@@ -289,7 +302,8 @@ sealed class _SortedFieldIndex<V> {
       _deletedKeys.add(key);
     }
     _pendingByKey[key] = value;
-    if (_pendingByKey.length + _deletedKeys.length >= _mergeThreshold) {
+    if (_pendingByKey.length + _deletedKeys.length >=
+        _putThreshold(_baseKeys.length)) {
       _compactPending();
     }
   }
@@ -298,7 +312,8 @@ sealed class _SortedFieldIndex<V> {
     _pendingByKey.remove(key);
     if (_baseKeys.isNotEmpty) {
       _deletedKeys.add(key);
-      if (_pendingByKey.length + _deletedKeys.length >= _mergeThreshold) {
+      if (_pendingByKey.length + _deletedKeys.length >=
+          _putThreshold(_baseKeys.length)) {
         _compactPending();
       }
     }
@@ -373,6 +388,9 @@ sealed class _SortedFieldIndex<V> {
   }) {
     if (limit != null && limit <= 0) {
       return const [];
+    }
+    if (_pendingByKey.length + _deletedKeys.length >= _mergeThreshold) {
+      _compactPending();
     }
 
     var start = 0;
@@ -759,7 +777,7 @@ final class SecondaryIndexStore {
       }
       return idx.query(
         min: prefix,
-        max: _prefixUpperBound(prefix),
+        max: prefixUpperBound(prefix),
         includeMin: true,
         includeMax: false,
         limit: limit,
@@ -811,7 +829,9 @@ final class SecondaryIndexStore {
   }
 }
 
-String? _prefixUpperBound(String prefix) {
+/// Smallest string greater than every string starting with [prefix], or
+/// `null` if no such bound exists (prefix of only `U+FFFF` code units).
+String? prefixUpperBound(String prefix) {
   final units = prefix.codeUnits.toList();
   for (var i = units.length - 1; i >= 0; i--) {
     if (units[i] < 0xFFFF) {

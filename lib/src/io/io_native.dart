@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import '../backend/async_mutex.dart';
 import '../backend/storage_backend.dart';
+import '../engine/walpack.dart';
 import '../errors.dart';
 import '../integrity/crc32c.dart';
 import '../integrity/xxh32.dart';
@@ -47,7 +48,8 @@ Future<StorageBackend> openNativeFileBackend(
 LockStrategy defaultNativeLockStrategy(
   String path, {
   required bool readOnly,
-}) => AdjacentLockStrategy(path, readOnly: readOnly);
+  Duration? timeout,
+}) => AdjacentLockStrategy(path, readOnly: readOnly, timeout: timeout);
 
 /// Native `dart:io` [StorageBackend] built on [RandomAccessFile].
 ///
@@ -689,6 +691,46 @@ final class IoStorageBackend
   }
 }
 
+/// File-system backups for native platforms.
+extension WalPackFileBackup on WalPack {
+  /// Writes a consistent copy of this container to [path] atomically.
+  ///
+  /// The copy is built in a sibling temp file, flushed, and renamed over
+  /// [path] (with a parent-directory fsync on POSIX), so [path] always holds
+  /// either the previous file or a complete backup. Safe while other
+  /// processes keep committing.
+  Future<void> backupToFile(String path) async {
+    if (backend case final IoStorageBackend io
+        when _canonicalizePath(io.path) == _canonicalizePath(path)) {
+      throw ArgumentError.value(path, 'path', 'Cannot back up onto itself');
+    }
+    final tempPath = '$path.backup.$pid.tmp';
+    final tempFile = File(tempPath);
+    if (tempFile.existsSync()) {
+      tempFile.deleteSync();
+    }
+    final dest = await IoStorageBackend.open(
+      tempPath,
+      createIfMissing: true,
+      readOnly: false,
+      ioMode: .sync,
+      keepHandleOpen: true,
+    );
+    try {
+      await copyTo(dest);
+      await dest.close();
+      await tempFile.rename(path);
+      await PosixFs.syncDirectoryAsync(File(path).absolute.parent.path);
+    } on Object {
+      await dest.close();
+      if (tempFile.existsSync()) {
+        tempFile.deleteSync();
+      }
+      rethrow;
+    }
+  }
+}
+
 String _resolveReplaceTarget(String path) {
   try {
     if (FileSystemEntity.isLinkSync(path)) {
@@ -832,11 +874,18 @@ _SharedLockSlot _acquireLockSlot(String lockPath, {required bool readOnly}) {
 /// descriptors unnecessarily.
 abstract base class _FileLockStrategyBase
     implements GenerationAwareLockStrategy {
-  _FileLockStrategyBase(String lockPath, {required bool readOnly})
-    : _slot = _acquireLockSlot(lockPath, readOnly: readOnly),
-      _lockPath = lockPath;
+  _FileLockStrategyBase(
+    String lockPath, {
+    required bool readOnly,
+    Duration? timeout,
+  }) : _slot = _acquireLockSlot(lockPath, readOnly: readOnly),
+       _lockPath = lockPath,
+       _timeout = timeout;
 
   final String _lockPath;
+
+  /// Maximum time to wait for a contended OS lock (`null` waits forever).
+  final Duration? _timeout;
   final _SharedLockSlot _slot;
   var _closed = false;
   _LockHoldMode _holdMode = .none;
@@ -931,8 +980,15 @@ abstract base class _FileLockStrategyBase
         try {
           raf.lockSync(nonBlockingMode);
         } on FileSystemException {
-          await raf.lock(blockingMode);
+          final timeout = _timeout;
+          if (timeout == null) {
+            await raf.lock(blockingMode);
+          } else {
+            await _lockWithTimeout(raf, nonBlockingMode, timeout);
+          }
         }
+      } on WalPackLockException {
+        rethrow;
       } on Object catch (error) {
         throw WalPackLockException(
           'Failed to acquire file lock on $_lockPath',
@@ -952,6 +1008,32 @@ abstract base class _FileLockStrategyBase
         }
       }
     });
+  }
+
+  Future<void> _lockWithTimeout(
+    RandomAccessFile raf,
+    FileLock mode,
+    Duration timeout,
+  ) async {
+    final deadline = DateTime.now().add(timeout);
+    var delay = const Duration(milliseconds: 1);
+    while (true) {
+      await Future<void>.delayed(delay);
+      try {
+        raf.lockSync(mode);
+        return;
+      } on FileSystemException {
+        if (!DateTime.now().isBefore(deadline)) {
+          throw WalPackLockException(
+            'Timed out after ${timeout.inMilliseconds} ms waiting for lock '
+            '$_lockPath (another process holds it)',
+          );
+        }
+        if (delay < const Duration(milliseconds: 50)) {
+          delay *= 2;
+        }
+      }
+    }
   }
 
   @override
@@ -1016,6 +1098,7 @@ final class TempDirLockStrategy extends _FileLockStrategyBase {
     String targetPath, {
     String? lockDirectory,
     super.readOnly = false,
+    super.timeout,
   }) : super(_resolveTempLockPath(targetPath, lockDirectory));
 
   static String _resolveTempLockPath(String targetPath, String? lockDirectory) {
@@ -1040,6 +1123,12 @@ final class AdjacentLockStrategy extends _FileLockStrategyBase {
   /// Creates an [AdjacentLockStrategy] for the container at [targetPath].
   ///
   /// With [readOnly], an existing lock file is opened without write access.
-  AdjacentLockStrategy(String targetPath, {super.readOnly = false})
-    : super('${_canonicalizePath(targetPath)}.lock');
+  ///
+  /// With [timeout], a contended lock is retried with backoff and fails with
+  /// `WalPackLockException` instead of waiting forever.
+  AdjacentLockStrategy(
+    String targetPath, {
+    super.readOnly = false,
+    super.timeout,
+  }) : super('${_canonicalizePath(targetPath)}.lock');
 }

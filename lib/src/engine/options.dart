@@ -76,6 +76,7 @@ final class WalPackOptions {
     this.limits = const WalPackLimits.standard(),
     this.readCacheBytes = 0,
     this.writerPool,
+    this.lockTimeout,
   });
 
   /// 4-character ASCII application identifier written when creating a new
@@ -134,6 +135,11 @@ final class WalPackOptions {
 
   /// Optional custom [BinaryWriterPool] for encoding metadata and typed chunks.
   final BinaryWriterPool? writerPool;
+
+  /// Maximum time `WalPack.openFile`'s default lock strategy waits for a lock
+  /// held by another process before throwing `WalPackLockException`
+  /// (`null` waits indefinitely). Ignored when [lockStrategy] is provided.
+  final Duration? lockTimeout;
 }
 
 /// Live storage and sequence statistics for an open `WalPack` container.

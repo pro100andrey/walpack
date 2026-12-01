@@ -45,8 +45,16 @@ final pack = await WalPack.openFile(
 ```
 
 - Missing parent directories and files are created automatically when `createIfMissing: true` (default).
-- For in-memory or Web/WASM containers, call `WalPack.inMemory()` with `options: WalPackOptions(codecs: CodecRegistry.core())`.
-- Always call `await pack.close()` when finished so buffered writes (if `flushOnCommit: false`) are flushed and lock handles are cleanly released.
+- For in-memory or Web/WASM containers, call `WalPack.inMemory()` (see [§9](#9-web--wasm)).
+- Always call `await pack.close()` when finished so buffered writes (if `flushOnCommit: false`) are flushed and lock handles are cleanly released. There is no finalizer: a leaked handle keeps its lock until the process exits.
+- Keep all handles to one file in **one isolate per process** (POSIX record locks are per process; a Flutter `compute()` isolate opening the same file can silently drop the main isolate's locks). Separate processes are fine.
+- Set `lockTimeout` (e.g. `Duration(seconds: 5)`) so a hung peer process surfaces as `WalPackLockException` instead of blocking forever.
+- Compaction is **manual by default** (`CompactionPolicy.manual()`): the WAL grows until you call `compact()`, and cold opens replay it. Apps should usually enable `CompactionPolicy.auto()` (§6).
+
+### Buffer ownership
+
+- Bytes passed to `putChunk` / `appendOp` are written **zero-copy**: do not mutate them until the returned future completes (`putChunkWith` / `appendOpWith` encode into their own buffer).
+- Bytes returned by `readChunk`, `readChunks`, `readPrefix`, `readChunkRaw`, and `readOps` are **read-only views**; copy them (`Uint8List.fromList`) before mutating.
 
 ---
 
@@ -144,7 +152,19 @@ switch (await pack.sync()) {
     reloadSnapshotState(generation, seq);
 }
 
-// Optimistic Concurrency Control (OCC)
+// Push-style updates (cheap polling: lock generation + file length)
+final subscription = pack.watch().listen((change) => refreshUi(change));
+
+// Read-modify-write with automatic retry on conflicts
+await pack.commitWithRetry(
+  () => pack.readChunk('counter'),
+  (tx, current) => tx.putChunk(
+    'counter',
+    Uint8List.fromList([(current?.first ?? 0) + 1]),
+  ),
+);
+
+// Manual Optimistic Concurrency Control (OCC)
 final result = await pack.commit(
   expectedSeq: knownSeq,
   (tx) => tx.putChunk('doc/state', updatedBytes),
@@ -196,4 +216,65 @@ final stats = await autoPack.compact(
 - **Transaction rules:** `commit()` callbacks must be synchronous (async callbacks throw `ArgumentError`), oversized transactions are rejected before writing, and payload buffers must not be mutated until the returned future completes. A failing automatic compaction never fails the durable commit; check `CommitCommitted.autoCompactionError`.
 - **Full Audit:** Call `await pack.verifyIntegrity()` to scan the Superblock, Base TOC, Base Index, every live chunk CRC32-C, and every WAL frame payload checksum.
 - **Typed Errors:** All format, I/O lock, version, app ID, state, and codec errors inherit from `sealed class WalPackException`.
+- **Typed Errors:** Runtime failures are `WalPackException` subtypes (corruption names the file via `WalPackCorruptException.path`); programming errors (bad arguments, oversized transactions, async callbacks) are `ArgumentError` / `RangeError` / `StateError`, following Dart conventions.
 - **Deterministic Fault Testing:** Wrap any `StorageBackend` in `FaultInjectionBackend` to inject torn writes, flush/truncate/read failures, or compaction crashes before or after the swap in unit tests (`example/custom_backend_example.dart`). Use `MemoryStorageBackend(trackDurability: true)` plus `simulateCrash()` to drop everything not made durable by `flush()`.
+- **Multi-handle tests without files:** `package:walpack/testing.dart` provides `SharedMemoryStorage`, so two `WalPack` handles can exercise `sync()`, `watch()`, conflicts, and peer compaction in plain unit tests (any platform).
+
+---
+
+## 8. Recipes
+
+**Project file save / load with autosave.** Store each document part under a stable key and let unchanged parts cost nothing:
+
+```dart
+Future<void> autosave(WalPack pack, Map<String, Uint8List> parts) =>
+    pack.commit((tx) {
+      for (final MapEntry(:key, :value) in parts.entries) {
+        tx.putChunk('doc/$key', value, skipIfUnchanged: true);
+      }
+    }); // CommitNoOp when nothing changed
+```
+
+**Delete a subtree atomically** (no race with concurrent writers):
+
+```dart
+await pack.commit((tx) => tx.deletePrefix('page/p1/'));
+```
+
+**Paginate large prefixes with bounded memory:**
+
+```dart
+String? cursor;
+while (true) {
+  final page = await pack.readPrefix('asset/', limit: 256, startAfter: cursor);
+  if (page.isEmpty) break;
+  process(page);
+  cursor = page.keys.last;
+}
+```
+
+**GUI + background agent.** Both open the same file with `openFile` (default `AdjacentLockStrategy`, or a `TempDirLockStrategy` with an explicit shared `lockDirectory`). The GUI subscribes to `pack.watch()`; the agent writes with `commitWithRetry`.
+
+**Undo / change history via ops.** Append domain deltas with `appendOp(opType: ..., payload: ...)` alongside chunk puts, read them back with `readOps(afterSeq: ...)`, and keep recent history across compactions with `compact(retainOpsAfterSeq: pack.lastSeq - n)`.
+
+**Schema versions.** `formatVersion` is walpack's on-disk format; keep your app's schema version in a chunk such as `meta/schema` and migrate in one transaction after opening (use `appId` to reject foreign files).
+
+**Backups, "Save As", export.**
+
+```dart
+await pack.backupToFile('project.backup.wpk'); // walpack_io: atomic, consistent
+final bytes = await pack.exportBytes();        // any platform
+final copy = await WalPack.inMemory(initialBytes: bytes);
+```
+
+A read-only handle on a damaged file (`walCorruption != null`) exports only the intact prefix, so `backupToFile` / `exportBytes` double as salvage tools.
+
+---
+
+## 9. Web & WASM
+
+`dart:io` is unavailable on the web, so `WalPack.openFile` throws `UnsupportedError` there. Options:
+
+- **Volatile:** `WalPack.inMemory()` (LZ4 and CRC32-C work everywhere; zlib is VM-only and is omitted from `CodecRegistry.standard()` on the web).
+- **Persist as a blob:** save `await pack.exportBytes()` to IndexedDB / a download and reopen with `WalPack.inMemory(initialBytes: bytes)`.
+- **Persistent backend:** implement `StorageBackend` over the Origin Private File System (`FileSystemSyncAccessHandle` in a worker gives positional `read`/`write`/`truncate`/`flush`, which map one-to-one onto `readAt`, `writeSegmentsAt`, `truncate`, and `flush`; implement `atomicReplace` by writing a sibling file and swapping it in) and open it with `WalPack.open(backend: ...)`.

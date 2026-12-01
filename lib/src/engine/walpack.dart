@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:pro_binary/pro_binary.dart';
@@ -24,6 +25,7 @@ import 'wal_scanner.dart';
 
 const _readCoalesceMaxGap = 4096;
 const int _readCoalesceMaxSpan = 256 * 1024;
+const int _copyBufferBytes = 1024 * 1024;
 
 /// High-performance, crash-safe, single-file binary container combining an
 /// immutable chunked snapshot with an append-only CRC32-C Write-Ahead Log
@@ -78,6 +80,11 @@ final class WalPack {
   /// the container) for safe multi-process coordination unless overridden in
   /// `options.lockStrategy`. The backend and lock strategy are closed if
   /// opening fails.
+  ///
+  /// Keep every handle to a container file in **one isolate per process**:
+  /// POSIX record locks belong to the process, so a second isolate (e.g. a
+  /// Flutter `compute()` worker) closing its own descriptor silently drops
+  /// the locks held by the first. Separate processes are fine.
   static Future<WalPack> openFile(
     String path, {
     WalPackOptions options = const WalPackOptions(),
@@ -89,16 +96,23 @@ final class WalPack {
     );
     final lockStrategy =
         options.lockStrategy ??
-        defaultNativeLockStrategy(path, readOnly: options.readOnly);
+        defaultNativeLockStrategy(
+          path,
+          readOnly: options.readOnly,
+          timeout: options.lockTimeout,
+        );
 
     try {
       return await open(
         backend: backend,
         options: _withResolvedLock(options, lockStrategy),
       );
-    } on Object {
+    } on Object catch (error) {
       await lockStrategy.close();
       await backend.close();
+      if (error is WalPackCorruptException) {
+        throw error.withPath(path);
+      }
       rethrow;
     }
   }
@@ -353,6 +367,7 @@ final class WalPack {
   final _ChunkReadCache? _readCache;
   final _mutex = AsyncMutex();
   final bool _readsMustRevalidate;
+  final _watchers = <StreamController<SyncResult>>{};
 
   /// Lock-file generation observed by the last read revalidation.
   int? _observedLockGeneration;
@@ -386,25 +401,58 @@ final class WalPack {
   String? get appId => _superblock.appId;
 
   /// Number of live chunks accessible across Base Snapshot and WAL tail.
-  int get chunkCount => _chunks.length;
+  int get chunkCount {
+    _ensureOpen();
+    return _chunks.length;
+  }
 
-  /// Iterable of all live chunk keys.
-  Iterable<String> get chunkKeys => _chunks.keys;
+  /// Live (not copied) iterable of all chunk keys in unspecified order.
+  ///
+  /// Do not iterate it across an `await` that may commit or [sync]; copy it
+  /// first (`chunkKeys.toList()`) or use [keysInRange] for sorted snapshots.
+  Iterable<String> get chunkKeys {
+    _ensureOpen();
+    return _chunks.keys;
+  }
 
   /// Iterable of all registered integer secondary index names.
-  Iterable<String> get intIndexNames => _indexes.intIndexNames;
+  Iterable<String> get intIndexNames {
+    _ensureOpen();
+    return _indexes.intIndexNames;
+  }
 
   /// Iterable of all registered string secondary index names.
-  Iterable<String> get stringIndexNames => _indexes.stringIndexNames;
+  Iterable<String> get stringIndexNames {
+    _ensureOpen();
+    return _indexes.stringIndexNames;
+  }
 
   /// Snapshot list of all live [ChunkMeta] entries.
-  List<ChunkMeta> get chunks => List<ChunkMeta>.unmodifiable(_chunks.values);
+  List<ChunkMeta> get chunks {
+    _ensureOpen();
+    return List<ChunkMeta>.unmodifiable(_chunks.values);
+  }
 
   /// Returns live chunk keys matching [prefix] in sorted lexicographic order
   /// via O(log N + K) binary search.
-  List<String> keysWithPrefix(String prefix, {int? limit}) {
+  ///
+  /// Pass the last key of the previous page as [startAfter] to paginate.
+  List<String> keysWithPrefix(String prefix, {int? limit, String? startAfter}) {
     _ensureOpen();
-    return _sortedKeys.keysWithPrefix(prefix, limit: limit);
+    return _prefixKeys(prefix, limit: limit, startAfter: startAfter);
+  }
+
+  List<String> _prefixKeys(String prefix, {int? limit, String? startAfter}) {
+    if (startAfter == null) {
+      return _sortedKeys.keysWithPrefix(prefix, limit: limit);
+    }
+    final pastPrefix = startAfter.compareTo(prefix) >= 0;
+    return _sortedKeys.keysInRange(
+      start: pastPrefix ? startAfter : prefix,
+      end: prefix.isEmpty ? null : prefixUpperBound(prefix),
+      includeStart: !pastPrefix,
+      limit: limit,
+    );
   }
 
   /// Returns live chunk keys in `[start, end)` (configurable inclusiveness) in
@@ -491,6 +539,7 @@ final class WalPack {
 
   /// Live storage and sequence statistics for this container.
   WalPackStats get stats {
+    _ensureOpen();
     final walChunkCount = _walChunkCount;
     return WalPackStats(
       generation: _superblock.generation,
@@ -507,16 +556,23 @@ final class WalPack {
   }
 
   /// Returns `true` if chunk [key] currently exists in the live index.
-  bool containsChunk(String key) => _chunks.containsKey(key);
+  bool containsChunk(String key) {
+    _ensureOpen();
+    return _chunks.containsKey(key);
+  }
 
   /// Returns the [ChunkMeta] for [key], or `null` if absent.
-  ChunkMeta? chunkMeta(String key) => _chunks[key];
+  ChunkMeta? chunkMeta(String key) {
+    _ensureOpen();
+    return _chunks[key];
+  }
 
   /// Reads and decompresses chunk [key], returning `null` if absent.
   ///
-  /// When `options.readCacheBytes > 0`, cache hits return an unmodifiable view
-  /// without acquiring file locks or touching storage. Otherwise only the
-  /// chunk range is read (`verifyChecksumOnRead` controls CRC32-C checks).
+  /// The returned bytes are always a read-only view (copy them to mutate).
+  /// When `options.readCacheBytes > 0`, cache hits are served without
+  /// acquiring file locks or touching storage. Otherwise only the chunk range
+  /// is read (`verifyChecksumOnRead` controls CRC32-C checks).
   Future<Uint8List?> readChunk(String key) => _mutex.synchronized(() {
     _ensureOpen();
     final meta = _chunks[key];
@@ -537,7 +593,7 @@ final class WalPack {
         return null;
       }
       final raw = await _readAndDecodeChunk(current);
-      return cache != null ? cache.put(key, raw) : raw;
+      return cache != null ? cache.put(key, raw) : raw.asUnmodifiableView();
     });
   });
 
@@ -552,15 +608,25 @@ final class WalPack {
 
   /// Finds keys starting with [prefix] via binary search and batch-reads their
   /// decoded payloads in a single coalesced pass.
-  Future<Map<String, Uint8List>> readPrefix(String prefix, {int? limit}) =>
-      _mutex.synchronized(() {
-        _ensureOpen();
-        final keys = _sortedKeys.keysWithPrefix(prefix, limit: limit);
-        if (keys.isEmpty) {
-          return Future<Map<String, Uint8List>>.value({});
-        }
-        return _readChunksLocked(keys);
-      });
+  ///
+  /// Pass the last key of the previous page as [startAfter] to paginate with
+  /// bounded memory.
+  Future<Map<String, Uint8List>> readPrefix(
+    String prefix, {
+    int? limit,
+    String? startAfter,
+  }) => _mutex.synchronized(() {
+    _ensureOpen();
+    final keys = _prefixKeys(
+      prefix,
+      limit: limit,
+      startAfter: startAfter,
+    );
+    if (keys.isEmpty) {
+      return Future<Map<String, Uint8List>>.value({});
+    }
+    return _readChunksLocked(keys);
+  });
 
   /// Finds keys within `[start, end)` via binary search and batch-reads their
   /// decoded payloads in a single coalesced pass.
@@ -698,7 +764,9 @@ final class WalPack {
         if (first.storedLength == 0 ||
             first.storedLength >= _readCoalesceMaxSpan) {
           final raw = await _readAndDecodeChunk(first);
-          result[first.key] = cache != null ? cache.put(first.key, raw) : raw;
+          result[first.key] = cache != null
+              ? cache.put(first.key, raw)
+              : raw.asUnmodifiableView();
           idx++;
           continue;
         }
@@ -722,7 +790,9 @@ final class WalPack {
 
         if (endIdx == idx + 1) {
           final raw = await _readAndDecodeChunk(first);
-          result[first.key] = cache != null ? cache.put(first.key, raw) : raw;
+          result[first.key] = cache != null
+              ? cache.put(first.key, raw)
+              : raw.asUnmodifiableView();
         } else {
           final spanBytes = await _backend.readAt(
             spanStart,
@@ -741,7 +811,9 @@ final class WalPack {
               storedView,
               copyIfUncompressed: true,
             );
-            result[meta.key] = cache != null ? cache.put(meta.key, raw) : raw;
+            result[meta.key] = cache != null
+                ? cache.put(meta.key, raw)
+                : raw.asUnmodifiableView();
           }
         }
         idx = endIdx;
@@ -814,7 +886,7 @@ final class WalPack {
               );
             }
           }
-          return (meta: meta, storedBytes: stored);
+          return (meta: meta, storedBytes: stored.asUnmodifiableView());
         });
       });
 
@@ -873,7 +945,7 @@ final class WalPack {
                   seq: frame.seq,
                   opType: opMeta.opType,
                   flags: opMeta.flags,
-                  payload: raw,
+                  payload: raw.asUnmodifiableView(),
                 ),
               );
             }
@@ -917,6 +989,16 @@ final class WalPack {
         minCompressBytes: _options.minCompressBytes,
         writerPool: _writerPool,
         existingKeyLookup: _chunks.containsKey,
+        existingMetaLookup: (key) => _chunks[key],
+        existingIndexLookup: _indexes.indexForChunk,
+        liveKeysInRange:
+            ({start, end, includeStart = true, includeEnd = false}) =>
+                _sortedKeys.keysInRange(
+                  start: start,
+                  end: end,
+                  includeStart: includeStart,
+                  includeEnd: includeEnd,
+                ),
         limits: _options.limits,
       );
       try {
@@ -1047,7 +1129,9 @@ final class WalPack {
   ///
   /// [data] is read when the commit executes (after any queued operations)
   /// and written zero-copy: do not modify it until the returned future
-  /// completes.
+  /// completes. With [skipIfUnchanged], returns [CommitNoOp] without writing
+  /// when the stored chunk is already identical (see
+  /// [CommitBuilder.putChunk]).
   Future<CommitResult> putChunk(
     String key,
     Uint8List data, {
@@ -1058,6 +1142,7 @@ final class WalPack {
     Map<String, String>? stringIndexes,
     int? expectedSeq,
     bool? flush,
+    bool skipIfUnchanged = false,
   }) => commit(
     (tx) => tx.putChunk(
       key,
@@ -1067,6 +1152,7 @@ final class WalPack {
       flags: flags,
       intIndexes: intIndexes,
       stringIndexes: stringIndexes,
+      skipIfUnchanged: skipIfUnchanged,
     ),
     expectedSeq: expectedSeq,
     flush: flush,
@@ -1193,6 +1279,157 @@ final class WalPack {
       expectedSeq: expectedSeq,
       flush: flush,
     );
+  }
+
+  /// Runs an optimistic read-modify-write transaction, retrying on
+  /// [CommitConflict].
+  ///
+  /// Each attempt syncs with other processes, records [lastSeq], awaits
+  /// [read] (which may read chunks asynchronously), then commits what [write]
+  /// queues for that value with that `expectedSeq`. If another writer
+  /// committed or compacted in between, the attempt is retried with fresh
+  /// state. A [write] that queues nothing returns [CommitNoOp].
+  ///
+  /// Throws [WalPackConflictException] after [maxAttempts] conflicts.
+  ///
+  /// ```dart
+  /// await pack.commitWithRetry(
+  ///   () => pack.readChunk('counter'),
+  ///   (tx, current) => tx.putChunk(
+  ///     'counter',
+  ///     Uint8List.fromList([(current?.first ?? 0) + 1]),
+  ///   ),
+  /// );
+  /// ```
+  Future<CommitResult> commitWithRetry<T>(
+    Future<T> Function() read,
+    void Function(CommitBuilder tx, T value) write, {
+    int maxAttempts = 5,
+    bool? flush,
+  }) async {
+    RangeError.checkValueInInterval(maxAttempts, 1, 1 << 30, 'maxAttempts');
+    for (var attempt = 1; ; attempt++) {
+      _ensureOpen();
+      if (_hasCrossProcessLocks) {
+        await sync();
+      }
+      final seq = _lastSeq;
+      final value = await read();
+      final result = await commit(
+        (tx) => write(tx, value),
+        expectedSeq: seq,
+        flush: flush,
+      );
+      if (result is! CommitConflict) {
+        return result;
+      }
+      if (attempt >= maxAttempts) {
+        throw WalPackConflictException(
+          attempts: attempt,
+          expectedSeq: result.expectedSeq,
+          actualSeq: result.actualSeq,
+        );
+      }
+    }
+  }
+
+  /// Writes a consistent, self-contained copy of the committed container to
+  /// [destination] (replacing its contents) and flushes it.
+  ///
+  /// Runs under a shared lock after syncing with other processes, so the copy
+  /// never contains a half-written frame. On a read-only handle that detected
+  /// [walCorruption], the copy contains only the intact prefix, which makes
+  /// this a salvage tool. See also `backupToFile` in `walpack_io`.
+  Future<void> copyTo(StorageBackend destination) => _mutex.synchronized(() {
+    _ensureOpen();
+    return _lockStrategy.withSharedLock(() async {
+      if (_hasCrossProcessLocks) {
+        await _syncLocked();
+      }
+      await destination.truncate(0);
+      var pos = 0;
+      while (pos < _walEndOffset) {
+        final remaining = _walEndOffset - pos;
+        final take = remaining > _copyBufferBytes
+            ? _copyBufferBytes
+            : remaining;
+        final bytes = await _backend.readAt(pos, take);
+        await destination.writeSegmentsAt(pos, [bytes]);
+        pos += take;
+      }
+      await destination.flush();
+    });
+  });
+
+  /// Returns a consistent copy of the committed container as bytes, ready for
+  /// `WalPack.inMemory(initialBytes: ...)`, downloads, or Web persistence
+  /// (IndexedDB / OPFS).
+  Future<Uint8List> exportBytes() async {
+    final memory = MemoryStorageBackend(
+      initialCapacity: _walEndOffset < 64 ? 64 : _walEndOffset,
+    );
+    await copyTo(memory);
+    return memory.toBytes();
+  }
+
+  /// Polls for changes committed by other processes or handles and emits
+  /// every [SyncAppended] / [SyncCompacted] (never [SyncUpToDate]).
+  ///
+  /// Each tick is a cheap [sync] (a lock-file generation check plus one
+  /// length query when nothing changed). Ticks never overlap, the stream
+  /// pauses polling while paused, and it closes when this handle is closed.
+  /// Sync failures are delivered as stream errors.
+  ///
+  /// ```dart
+  /// final sub = pack.watch().listen((change) => reloadUi(change));
+  /// ```
+  Stream<SyncResult> watch({
+    Duration interval = const Duration(milliseconds: 250),
+  }) {
+    if (interval <= Duration.zero) {
+      throw ArgumentError.value(interval, 'interval', 'Must be positive');
+    }
+    _ensureOpen();
+    Timer? timer;
+    var busy = false;
+    late final StreamController<SyncResult> controller;
+
+    Future<void> tick() async {
+      if (busy || controller.isClosed) {
+        return;
+      }
+      busy = true;
+      try {
+        final result = await sync();
+        if (result is! SyncUpToDate && !controller.isClosed) {
+          controller.add(result);
+        }
+      } on WalPackClosedException {
+        timer?.cancel();
+        await controller.close();
+      } on Object catch (error, stack) {
+        if (!controller.isClosed) {
+          controller.addError(error, stack);
+        }
+      } finally {
+        busy = false;
+      }
+    }
+
+    void start() => timer = Timer.periodic(interval, (_) => tick());
+    void stop() => timer?.cancel();
+
+    controller = StreamController<SyncResult>(
+      onListen: start,
+      onPause: stop,
+      onResume: start,
+      onCancel: () {
+        stop();
+        _watchers.remove(controller);
+      },
+    );
+    _watchers.add(controller);
+    return controller.stream;
   }
 
   /// Synchronizes this open handle with external commits or compactions written
@@ -1423,6 +1660,10 @@ final class WalPack {
     }
     _closed = true;
     _readCache?.clear();
+    for (final watcher in _watchers.toList()) {
+      unawaited(watcher.close());
+    }
+    _watchers.clear();
     try {
       if (!_options.readOnly && _hasUnflushedWrites) {
         await _backend.flush();
@@ -1813,7 +2054,7 @@ Future<_LoadedContainer> _loadFullFromBackend({
   final sbBytes = await backend.readAt(0, superblockSize);
   final sb = decodeSuperblock(sbBytes);
   if (expectedAppId != null && sb.appId != expectedAppId) {
-    throw WalPackAppIdMismatchException(expectedAppId, sb.appId ?? '');
+    throw WalPackAppIdMismatchException(expectedAppId, sb.appId);
   }
   if (sb.walStartOffset > fileLength) {
     throw WalPackCorruptException(
@@ -2025,6 +2266,7 @@ WalPackOptions _withResolvedLock(
   limits: options.limits,
   readCacheBytes: options.readCacheBytes,
   writerPool: options.writerPool,
+  lockTimeout: options.lockTimeout,
 );
 
 WalPackOptions _resolveOptions(
@@ -2048,4 +2290,5 @@ WalPackOptions _resolveOptions(
   limits: options.limits,
   readCacheBytes: options.readCacheBytes,
   writerPool: writerPool,
+  lockTimeout: options.lockTimeout,
 );
