@@ -284,11 +284,10 @@ sealed class _SortedFieldIndex<V> {
 
   int _compare(V a, V b);
 
-  bool get isEmpty =>
-      (_baseKeys.length - _deletedKeys.length) <= 0 && _pendingByKey.isEmpty;
-
   void put(String key, V value) {
-    _deletedKeys.add(key);
+    if (_baseKeys.isNotEmpty) {
+      _deletedKeys.add(key);
+    }
     _pendingByKey[key] = value;
     if (_pendingByKey.length + _deletedKeys.length >= _mergeThreshold) {
       _compactPending();
@@ -297,9 +296,11 @@ sealed class _SortedFieldIndex<V> {
 
   void remove(String key) {
     _pendingByKey.remove(key);
-    _deletedKeys.add(key);
-    if (_deletedKeys.length >= _mergeThreshold && _baseKeys.isNotEmpty) {
-      _compactPending();
+    if (_baseKeys.isNotEmpty) {
+      _deletedKeys.add(key);
+      if (_pendingByKey.length + _deletedKeys.length >= _mergeThreshold) {
+        _compactPending();
+      }
     }
   }
 
@@ -521,15 +522,21 @@ final class SecondaryIndexStore {
   SecondaryIndexStore._({
     required Map<String, _SortedIntIndex> intIndexes,
     required Map<String, _SortedStringIndex> stringIndexes,
+    required Map<String, int> intCounts,
+    required Map<String, int> stringCounts,
     required Map<String, ChunkIndexData> chunkIndexes,
   }) : _intIndexes = intIndexes,
        _stringIndexes = stringIndexes,
+       _intCounts = intCounts,
+       _stringCounts = stringCounts,
        _chunkIndexes = chunkIndexes;
 
   /// Creates an empty [SecondaryIndexStore].
   factory SecondaryIndexStore.empty() => SecondaryIndexStore._(
     intIndexes: {},
     stringIndexes: {},
+    intCounts: {},
+    stringCounts: {},
     chunkIndexes: {},
   );
 
@@ -537,28 +544,42 @@ final class SecondaryIndexStore {
   /// without re-sorting base index arrays.
   factory SecondaryIndexStore.fromBaseIndex(DecodedBaseIndex base) {
     final ints = <String, _SortedIntIndex>{};
+    final intCounts = <String, int>{};
     for (final entry in base.intIndexes.entries) {
+      if (entry.value.keys.isEmpty) {
+        continue;
+      }
       ints[entry.key] = _SortedIntIndex(
         baseValues: List<int>.of(entry.value.values),
         baseKeys: List<String>.of(entry.value.keys),
       );
+      intCounts[entry.key] = entry.value.keys.length;
     }
     final strs = <String, _SortedStringIndex>{};
+    final stringCounts = <String, int>{};
     for (final entry in base.stringIndexes.entries) {
+      if (entry.value.keys.isEmpty) {
+        continue;
+      }
       strs[entry.key] = _SortedStringIndex(
         baseValues: List<String>.of(entry.value.values),
         baseKeys: List<String>.of(entry.value.keys),
       );
+      stringCounts[entry.key] = entry.value.keys.length;
     }
     return SecondaryIndexStore._(
       intIndexes: ints,
       stringIndexes: strs,
+      intCounts: intCounts,
+      stringCounts: stringCounts,
       chunkIndexes: Map<String, ChunkIndexData>.of(base.chunkIndexes),
     );
   }
 
   final Map<String, _SortedIntIndex> _intIndexes;
   final Map<String, _SortedStringIndex> _stringIndexes;
+  final Map<String, int> _intCounts;
+  final Map<String, int> _stringCounts;
   final Map<String, ChunkIndexData> _chunkIndexes;
 
   /// Returns `true` if no secondary indexes currently hold any entries.
@@ -574,6 +595,8 @@ final class SecondaryIndexStore {
       for (final entry in _stringIndexes.entries)
         entry.key: entry.value.clone(),
     },
+    intCounts: Map<String, int>.of(_intCounts),
+    stringCounts: Map<String, int>.of(_stringCounts),
     chunkIndexes: Map<String, ChunkIndexData>.of(_chunkIndexes),
   );
 
@@ -600,7 +623,8 @@ final class SecondaryIndexStore {
     }
 
     for (final entry in next.intIndexes.entries) {
-      if (prev?.intIndexes[entry.key] == entry.value) {
+      final hadKey = prev != null && prev.intIndexes.containsKey(entry.key);
+      if (hadKey && prev.intIndexes[entry.key] == entry.value) {
         continue;
       }
       _intIndexes
@@ -609,9 +633,13 @@ final class SecondaryIndexStore {
             () => _SortedIntIndex(baseValues: const [], baseKeys: const []),
           )
           .put(key, entry.value);
+      if (!hadKey) {
+        _intCounts[entry.key] = (_intCounts[entry.key] ?? 0) + 1;
+      }
     }
     for (final entry in next.stringIndexes.entries) {
-      if (prev?.stringIndexes[entry.key] == entry.value) {
+      final hadKey = prev != null && prev.stringIndexes.containsKey(entry.key);
+      if (hadKey && prev.stringIndexes[entry.key] == entry.value) {
         continue;
       }
       _stringIndexes
@@ -620,6 +648,9 @@ final class SecondaryIndexStore {
             () => _SortedStringIndex(baseValues: const [], baseKeys: const []),
           )
           .put(key, entry.value);
+      if (!hadKey) {
+        _stringCounts[entry.key] = (_stringCounts[entry.key] ?? 0) + 1;
+      }
     }
     _chunkIndexes[key] = next;
   }
@@ -631,23 +662,53 @@ final class SecondaryIndexStore {
       return;
     }
     for (final name in prev.intIndexes.keys) {
-      _intIndexes[name]?.remove(key);
+      _removeIntKey(name, key);
     }
     for (final name in prev.stringIndexes.keys) {
-      _stringIndexes[name]?.remove(key);
+      _removeStringKey(name, key);
     }
   }
 
   void _removeDiff(String key, ChunkIndexData prev, ChunkIndexData next) {
     for (final name in prev.intIndexes.keys) {
       if (!next.intIndexes.containsKey(name)) {
-        _intIndexes[name]?.remove(key);
+        _removeIntKey(name, key);
       }
     }
     for (final name in prev.stringIndexes.keys) {
       if (!next.stringIndexes.containsKey(name)) {
-        _stringIndexes[name]?.remove(key);
+        _removeStringKey(name, key);
       }
+    }
+  }
+
+  void _removeIntKey(String name, String key) {
+    final idx = _intIndexes[name];
+    if (idx == null) {
+      return;
+    }
+    idx.remove(key);
+    final nextCount = (_intCounts[name] ?? 1) - 1;
+    if (nextCount <= 0) {
+      _intCounts.remove(name);
+      _intIndexes.remove(name);
+    } else {
+      _intCounts[name] = nextCount;
+    }
+  }
+
+  void _removeStringKey(String name, String key) {
+    final idx = _stringIndexes[name];
+    if (idx == null) {
+      return;
+    }
+    idx.remove(key);
+    final nextCount = (_stringCounts[name] ?? 1) - 1;
+    if (nextCount <= 0) {
+      _stringCounts.remove(name);
+      _stringIndexes.remove(name);
+    } else {
+      _stringCounts[name] = nextCount;
     }
   }
 

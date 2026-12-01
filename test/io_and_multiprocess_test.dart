@@ -241,5 +241,84 @@ void main() {
         await handleB.close();
       },
     );
+
+    test(
+      'ZLibChunkCodec bounds decompressed output against zip-bomb payloads',
+      () {
+        final codec = ZLibChunkCodec();
+        final bigZeros = Uint8List(512 * 1024);
+        final compressed = codec.encode(bigZeros);
+        expect(compressed.length, lessThan(4096));
+
+        expect(
+          () => codec.decode(compressed, 64),
+          throwsA(isA<WalPackCodecException>()),
+        );
+        expect(() => codec.decode(compressed, -1), throwsRangeError);
+        expect(codec.decode(compressed, bigZeros.length), equals(bigZeros));
+      },
+    );
+
+    test(
+      'IoStorageBackend validates bounds and AdjacentLockStrategy handles '
+      'non-canonical paths',
+      () async {
+        final filePath = '${tempDir.path}/bounds.wpk';
+        final backend = await IoStorageBackend.open(
+          filePath,
+          createIfMissing: true,
+          readOnly: false,
+        );
+        await backend.writeSegmentsAt(0, [_utf8('hello')]);
+        await expectLater(
+          () => backend.copyRangeTo(
+            sourceOffset: -1,
+            length: 1,
+            dest: backend,
+            destOffset: 0,
+          ),
+          throwsRangeError,
+        );
+        await expectLater(
+          () => backend.copyRangeTo(
+            sourceOffset: 0,
+            length: -1,
+            dest: backend,
+            destOffset: 0,
+          ),
+          throwsRangeError,
+        );
+        await expectLater(
+          () => backend.truncate(-1),
+          throwsRangeError,
+        );
+        await backend.close();
+
+        // AdjacentLockStrategy shares the same slot even if one caller passes
+        // a non-canonical `./` path segment, and closing one preserves lock
+        // safety for the other.
+        final canonPath = '${tempDir.path}/adj.wpk';
+        final nonCanonPath = '${tempDir.path}/./adj.wpk';
+        final h1 = await WalPack.openFile(
+          canonPath,
+          options: WalPackOptions(
+            lockStrategy: AdjacentLockStrategy(canonPath),
+          ),
+        );
+        final h2 = await WalPack.openFile(
+          nonCanonPath,
+          options: WalPackOptions(
+            lockStrategy: AdjacentLockStrategy(nonCanonPath),
+          ),
+        );
+        await h1.putChunk('k1', _utf8('v1'));
+        await h1.close();
+
+        await h2.sync();
+        expect(await h2.readChunk('k1'), equals(_utf8('v1')));
+        await h2.putChunk('k2', _utf8('v2'));
+        await h2.close();
+      },
+    );
   });
 }

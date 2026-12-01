@@ -66,6 +66,15 @@ void writeSafeUint64(BinaryWriter writer, int value) {
     throw RangeError.value(value, 'value', 'Must be non-negative');
   }
   if (_isJs) {
+    if (value > _jsMaxSafeInt) {
+      throw RangeError.range(
+        value,
+        0,
+        _jsMaxSafeInt,
+        'value',
+        'Unsigned integer exceeds JS safe 53-bit integer precision',
+      );
+    }
     final lo = value % _twoPow32;
     final hi = (value - lo) ~/ _twoPow32;
     writer
@@ -86,6 +95,11 @@ int readSafeUint64(BinaryReader reader) {
   if (_isJs) {
     final lo = reader.readUint32(.little);
     final hi = reader.readUint32(.little);
+    if (hi > 2097151) {
+      throw const WalPackCorruptException(
+        'Unsigned 64-bit integer exceeds JS 53-bit safe range',
+      );
+    }
     return lo + hi * _twoPow32;
   }
   return reader.readUint64(.little);

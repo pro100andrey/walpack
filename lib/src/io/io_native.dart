@@ -352,6 +352,12 @@ final class IoStorageBackend implements FastCopyStorageBackend {
     required StorageBackend dest,
     required int destOffset,
   }) async {
+    if (sourceOffset < 0 || length < 0 || destOffset < 0) {
+      throw RangeError(
+        'Negative copy argument: sourceOffset=$sourceOffset, '
+        'length=$length, destOffset=$destOffset',
+      );
+    }
     if (length == 0) {
       return;
     }
@@ -365,105 +371,23 @@ final class IoStorageBackend implements FastCopyStorageBackend {
 
     try {
       if (useAsync) {
-        await _seekAsync(raf, sourceOffset);
-        var copied = 0;
-        if (dest is IoStorageBackend && !dest.readOnly) {
-          final destRaf = dest._requireOpen();
-          try {
-            await dest._seekAsync(destRaf, destOffset);
-            while (copied < length) {
-              final rem = length - copied;
-              final take = rem > copyBufSize ? copyBufSize : rem;
-              final read = await raf.readInto(buffer, 0, take);
-              if (read != take) {
-                _knownPos = -1;
-                throw RangeError(
-                  'Short copy read at ${sourceOffset + copied}: '
-                  'expected $take, got $read',
-                );
-              }
-              await destRaf.writeFrom(buffer, 0, read);
-              copied += read;
-            }
-            _knownPos = sourceOffset + length;
-            dest._knownPos = destOffset + length;
-            return;
-          } on Object {
-            dest._knownPos = -1;
-            rethrow;
-          } finally {
-            dest._releaseIfTransient();
-          }
-        }
-
-        while (copied < length) {
-          final rem = length - copied;
-          final take = rem > copyBufSize ? copyBufSize : rem;
-          final read = await raf.readInto(buffer, 0, take);
-          if (read != take) {
-            _knownPos = -1;
-            throw RangeError(
-              'Short copy read at ${sourceOffset + copied}: '
-              'expected $take, got $read',
-            );
-          }
-          await dest.writeSegmentsAt(
-            destOffset + copied,
-            [Uint8List.sublistView(buffer, 0, read)],
-          );
-          copied += read;
-        }
-        _knownPos = sourceOffset + length;
-        return;
-      }
-
-      _seekSync(raf, sourceOffset);
-      var copied = 0;
-      if (dest is IoStorageBackend && !dest.readOnly) {
-        final destRaf = dest._requireOpen();
-        try {
-          dest._seekSync(destRaf, destOffset);
-          while (copied < length) {
-            final rem = length - copied;
-            final take = rem > copyBufSize ? copyBufSize : rem;
-            final read = raf.readIntoSync(buffer, 0, take);
-            if (read != take) {
-              _knownPos = -1;
-              throw RangeError(
-                'Short copy read at ${sourceOffset + copied}: '
-                'expected $take, got $read',
-              );
-            }
-            destRaf.writeFromSync(buffer, 0, read);
-            copied += read;
-          }
-          _knownPos = sourceOffset + length;
-          dest._knownPos = destOffset + length;
-          return;
-        } on Object {
-          dest._knownPos = -1;
-          rethrow;
-        } finally {
-          dest._releaseIfTransient();
-        }
-      }
-
-      while (copied < length) {
-        final rem = length - copied;
-        final take = rem > copyBufSize ? copyBufSize : rem;
-        final read = raf.readIntoSync(buffer, 0, take);
-        if (read != take) {
-          _knownPos = -1;
-          throw RangeError(
-            'Short copy read at ${sourceOffset + copied}: '
-            'expected $take, got $read',
-          );
-        }
-        await dest.writeSegmentsAt(
-          destOffset + copied,
-          [Uint8List.sublistView(buffer, 0, read)],
+        await _copyRangeAsync(
+          raf: raf,
+          buffer: buffer,
+          sourceOffset: sourceOffset,
+          length: length,
+          dest: dest,
+          destOffset: destOffset,
         );
-        copied += read;
+      } else {
+        await _copyRangeSync(
+          raf: raf,
+          buffer: buffer,
+          sourceOffset: sourceOffset,
+          length: length,
+          dest: dest,
+          destOffset: destOffset,
+        );
       }
       _knownPos = sourceOffset + length;
     } on Object {
@@ -474,8 +398,118 @@ final class IoStorageBackend implements FastCopyStorageBackend {
     }
   }
 
+  Never _throwShortCopyRead(int offset, int expected, int actual) {
+    _knownPos = -1;
+    throw RangeError(
+      'Short copy read at $offset: expected $expected, got $actual',
+    );
+  }
+
+  Future<void> _copyRangeAsync({
+    required RandomAccessFile raf,
+    required Uint8List buffer,
+    required int sourceOffset,
+    required int length,
+    required StorageBackend dest,
+    required int destOffset,
+  }) async {
+    final bufSize = buffer.length;
+    await _seekAsync(raf, sourceOffset);
+    var copied = 0;
+
+    if (dest is IoStorageBackend && !dest.readOnly) {
+      final destRaf = dest._requireOpen();
+      try {
+        await dest._seekAsync(destRaf, destOffset);
+        while (copied < length) {
+          final rem = length - copied;
+          final take = rem > bufSize ? bufSize : rem;
+          final read = await raf.readInto(buffer, 0, take);
+          if (read != take) {
+            _throwShortCopyRead(sourceOffset + copied, take, read);
+          }
+          await destRaf.writeFrom(buffer, 0, read);
+          copied += read;
+        }
+        dest._knownPos = destOffset + length;
+        return;
+      } on Object {
+        dest._knownPos = -1;
+        rethrow;
+      } finally {
+        dest._releaseIfTransient();
+      }
+    }
+
+    while (copied < length) {
+      final rem = length - copied;
+      final take = rem > bufSize ? bufSize : rem;
+      final read = await raf.readInto(buffer, 0, take);
+      if (read != take) {
+        _throwShortCopyRead(sourceOffset + copied, take, read);
+      }
+      await dest.writeSegmentsAt(
+        destOffset + copied,
+        [Uint8List.sublistView(buffer, 0, read)],
+      );
+      copied += read;
+    }
+  }
+
+  Future<void> _copyRangeSync({
+    required RandomAccessFile raf,
+    required Uint8List buffer,
+    required int sourceOffset,
+    required int length,
+    required StorageBackend dest,
+    required int destOffset,
+  }) async {
+    final bufSize = buffer.length;
+    _seekSync(raf, sourceOffset);
+    var copied = 0;
+
+    if (dest is IoStorageBackend && !dest.readOnly) {
+      final destRaf = dest._requireOpen();
+      try {
+        dest._seekSync(destRaf, destOffset);
+        while (copied < length) {
+          final rem = length - copied;
+          final take = rem > bufSize ? bufSize : rem;
+          final read = raf.readIntoSync(buffer, 0, take);
+          if (read != take) {
+            _throwShortCopyRead(sourceOffset + copied, take, read);
+          }
+          destRaf.writeFromSync(buffer, 0, read);
+          copied += read;
+        }
+        dest._knownPos = destOffset + length;
+        return;
+      } on Object {
+        dest._knownPos = -1;
+        rethrow;
+      } finally {
+        dest._releaseIfTransient();
+      }
+    }
+
+    while (copied < length) {
+      final rem = length - copied;
+      final take = rem > bufSize ? bufSize : rem;
+      final read = raf.readIntoSync(buffer, 0, take);
+      if (read != take) {
+        _throwShortCopyRead(sourceOffset + copied, take, read);
+      }
+      await dest.writeSegmentsAt(
+        destOffset + copied,
+        [Uint8List.sublistView(buffer, 0, read)],
+      );
+      copied += read;
+    }
+  }
+
   @override
   Future<void> truncate(int newLength) async {
+    RangeError.checkNotNegative(newLength, 'newLength');
     if (readOnly) {
       throw const WalPackReadOnlyException();
     }
@@ -552,10 +586,11 @@ final class IoStorageBackend implements FastCopyStorageBackend {
         }
       } else {
         await tempFile.rename(path);
-        _raf = await File(path).open(mode: FileMode.append);
+        _raf = null;
         if (oldRaf != null) {
           await oldRaf.close();
         }
+        _raf = await File(path).open(mode: FileMode.append);
       }
     } on Object {
       _knownPos = -1;
@@ -639,16 +674,16 @@ final class _SharedLockSlot {
     return opened;
   }
 
-  Future<bool> releaseRef() => mutex.synchronized(() {
+  Future<void> releaseRef(void Function() onEmpty) => mutex.synchronized(() {
     refCount--;
     if (refCount <= 0) {
       refCount = 0;
       final existing = raf;
       raf = null;
       existing?.closeSync();
-      return Future<bool>.value(true);
+      onEmpty();
     }
-    return Future<bool>.value(false);
+    return Future<void>.value();
   });
 }
 
@@ -782,11 +817,33 @@ abstract base class _FileLockStrategyBase
       return;
     }
     _closed = true;
-    final empty = await _slot.releaseRef();
-    if (empty && identical(_processLockRegistry[_lockPath], _slot)) {
-      _processLockRegistry.remove(_lockPath);
+    await _slot.releaseRef(() {
+      if (identical(_processLockRegistry[_lockPath], _slot)) {
+        _processLockRegistry.remove(_lockPath);
+      }
+    });
+  }
+}
+
+String _canonicalizePath(String targetPath) {
+  final file = File(targetPath);
+  final abs = file.absolute.path;
+  final sep = Platform.pathSeparator;
+  final idx = abs.lastIndexOf(sep);
+  if (idx <= 0) {
+    return abs;
+  }
+  final parentPath = abs.substring(0, idx);
+  final name = abs.substring(idx + 1);
+  final parent = Directory(parentPath);
+  if (parent.existsSync()) {
+    try {
+      return '${parent.resolveSymbolicLinksSync()}$sep$name';
+    } on Object {
+      return abs;
     }
   }
+  return abs;
 }
 
 /// Recommended multi-process [LockStrategy] that keeps the project directory
@@ -812,27 +869,6 @@ final class TempDirLockStrategy extends _FileLockStrategyBase {
     return '$dir${Platform.pathSeparator}walpack_locks'
         '${Platform.pathSeparator}$h1$h2.lock';
   }
-
-  static String _canonicalizePath(String targetPath) {
-    final file = File(targetPath);
-    final abs = file.absolute.path;
-    final sep = Platform.pathSeparator;
-    final idx = abs.lastIndexOf(sep);
-    if (idx <= 0) {
-      return abs;
-    }
-    final parentPath = abs.substring(0, idx);
-    final name = abs.substring(idx + 1);
-    final parent = Directory(parentPath);
-    if (parent.existsSync()) {
-      try {
-        return '${parent.resolveSymbolicLinksSync()}$sep$name';
-      } on Object {
-        return abs;
-      }
-    }
-    return abs;
-  }
 }
 
 /// Multi-process [LockStrategy] storing `<targetPath>.lock` directly next to
@@ -840,5 +876,6 @@ final class TempDirLockStrategy extends _FileLockStrategyBase {
 /// see the same lock file path regardless of temp directory location).
 final class AdjacentLockStrategy extends _FileLockStrategyBase {
   /// Creates an [AdjacentLockStrategy] for the container at [targetPath].
-  AdjacentLockStrategy(String targetPath) : super('$targetPath.lock');
+  AdjacentLockStrategy(String targetPath)
+    : super('${_canonicalizePath(targetPath)}.lock');
 }

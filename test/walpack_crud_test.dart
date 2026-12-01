@@ -322,5 +322,109 @@ void main() {
       await asyncPack.close();
       expect(countingAsyncWrite.flushCount, 1);
     });
+
+    test(
+      'MemoryStorageBackend isolates readAt slices and validates copyRangeTo',
+      () async {
+        final mem = MemoryStorageBackend();
+        final pack = await WalPack.open(
+          backend: mem,
+          options: const WalPackOptions(
+            defaultCodecId: codecIdNone,
+          ),
+        );
+        await pack.putChunk('plain', _utf8('abcdef'));
+        await pack.compact();
+
+        final slice = (await pack.readChunk('plain'))!;
+        slice[0] = 0x58; // 'X'
+        expect(await pack.readChunk('plain'), equals(_utf8('abcdef')));
+        expect((await pack.verifyIntegrity()).isValid, isTrue);
+
+        await expectLater(
+          () => mem.copyRangeTo(
+            sourceOffset: 0,
+            length: -1,
+            dest: mem,
+            destOffset: 0,
+          ),
+          throwsRangeError,
+        );
+        await expectLater(
+          () => mem.copyRangeTo(
+            sourceOffset: 0,
+            length: 0,
+            dest: mem,
+            destOffset: -1,
+          ),
+          throwsRangeError,
+        );
+        await pack.close();
+      },
+    );
+
+    test(
+      'appendOpWith validates open and writable before calling encode',
+      () async {
+        final roMem = MemoryStorageBackend();
+        final seed = await WalPack.open(backend: roMem);
+        await seed.putChunk('k', _utf8('v'));
+        final snapshot = roMem.toBytes();
+        await seed.close();
+
+        final roPack = await WalPack.open(
+          backend: MemoryStorageBackend.fromBytes(snapshot),
+          options: const WalPackOptions(readOnly: true),
+        );
+        var encodeCalled = false;
+        expect(
+          () => roPack.appendOpWith(
+            opType: 1,
+            encode: (_) => encodeCalled = true,
+          ),
+          throwsA(isA<WalPackReadOnlyException>()),
+        );
+        expect(encodeCalled, isFalse);
+        await roPack.close();
+
+        expect(
+          () => roPack.appendOpWith(
+            opType: 1,
+            encode: (_) => encodeCalled = true,
+          ),
+          throwsA(isA<WalPackClosedException>()),
+        );
+        expect(encodeCalled, isFalse);
+      },
+    );
+
+    test('CommitBuilder.putBlobIfAbsent forwards secondary indexes', () async {
+      final pack = await WalPack.inMemory();
+      late bool insertedFirst;
+      late bool insertedSecond;
+      await pack.commit((tx) {
+        insertedFirst = tx.putBlobIfAbsent(
+          'blob/1',
+          _utf8('payload-1'),
+          intIndexes: const {'size': 9},
+          stringIndexes: const {'mime': 'image/png'},
+        );
+        insertedSecond = tx.putBlobIfAbsent(
+          'blob/1',
+          _utf8('payload-2'),
+          intIndexes: const {'size': 999},
+          stringIndexes: const {'mime': 'text/plain'},
+        );
+      });
+
+      expect(insertedFirst, isTrue);
+      expect(insertedSecond, isFalse);
+      expect(pack.queryIntIndex('size', min: 9, max: 9), equals(['blob/1']));
+      expect(
+        pack.queryStringIndex('mime', prefix: 'image/'),
+        equals(['blob/1']),
+      );
+      await pack.close();
+    });
   });
 }

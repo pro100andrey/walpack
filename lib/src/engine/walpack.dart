@@ -277,12 +277,26 @@ final class WalPack {
           lockStrategy.writeGenerationSync(sb.generation);
         }
         if (sb.generation != loaded.superblock.generation) {
-          return _loadFullFromBackend(
+          final latestLen = await backend.length();
+          final reloaded = await _loadFullFromBackend(
             backend: backend,
             expectedAppId: options.expectedAppId,
             autoRecoverTornTail: options.autoRecoverTornTail,
             limits: options.limits,
           );
+          recoveredTorn = reloaded.scan.tornBytes;
+          if (reloaded.scan.hadTornTail &&
+              reloaded.scan.validEndOffset < latestLen) {
+            await backend.truncate(reloaded.scan.validEndOffset);
+            await backend.flush();
+            return _loadFullFromBackend(
+              backend: backend,
+              expectedAppId: options.expectedAppId,
+              autoRecoverTornTail: options.autoRecoverTornTail,
+              limits: options.limits,
+            );
+          }
+          return reloaded;
         }
         return loaded;
       });
@@ -500,7 +514,7 @@ final class WalPack {
         _ensureOpen();
         final keys = _sortedKeys.keysWithPrefix(prefix, limit: limit);
         if (keys.isEmpty) {
-          return Future<Map<String, Uint8List>>.value(const {});
+          return Future<Map<String, Uint8List>>.value({});
         }
         return _readChunksLocked(keys);
       });
@@ -523,7 +537,7 @@ final class WalPack {
       limit: limit,
     );
     if (keys.isEmpty) {
-      return Future<Map<String, Uint8List>>.value(const {});
+      return Future<Map<String, Uint8List>>.value({});
     }
     return _readChunksLocked(keys);
   });
@@ -548,7 +562,7 @@ final class WalPack {
       limit: limit,
     );
     if (keys.isEmpty) {
-      return Future<Map<String, Uint8List>>.value(const {});
+      return Future<Map<String, Uint8List>>.value({});
     }
     return _readChunksLocked(keys);
   });
@@ -575,7 +589,7 @@ final class WalPack {
       limit: limit,
     );
     if (keys.isEmpty) {
-      return Future<Map<String, Uint8List>>.value(const {});
+      return Future<Map<String, Uint8List>>.value({});
     }
     return _readChunksLocked(keys);
   });
@@ -653,42 +667,17 @@ final class WalPack {
           );
           for (var k = idx; k < endIdx; k++) {
             final meta = misses[k];
-            if (meta.rawLength > _options.limits.maxChunkRawBytes) {
-              throw WalPackCorruptException(
-                'Chunk "${meta.key}" rawLength (${meta.rawLength}) exceeds '
-                'maxChunkRawBytes (${_options.limits.maxChunkRawBytes})',
-              );
-            }
             final rel = meta.offset - spanStart;
             final storedView = Uint8List.sublistView(
               spanBytes,
               rel,
               rel + meta.storedLength,
             );
-            if (_options.verifyChecksumOnRead) {
-              final computed = crc32c(storedView);
-              if (computed != meta.payloadCrc32) {
-                throw WalPackCorruptException(
-                  'Chunk "${meta.key}" CRC32-C mismatch: '
-                  'stored=0x${meta.payloadCrc32.toRadixString(16)}, '
-                  'computed=0x${computed.toRadixString(16)}',
-                );
-              }
-            }
-            final Uint8List raw;
-            if (meta.codecId == codecIdNone) {
-              if (storedView.length != meta.rawLength) {
-                throw WalPackCodecException(
-                  'Raw length mismatch for uncompressed chunk: '
-                  'got ${storedView.length}, expected ${meta.rawLength}',
-                );
-              }
-              raw = Uint8List.fromList(storedView);
-            } else {
-              raw = _codecs
-                  .require(meta.codecId)
-                  .decode(storedView, meta.rawLength);
-            }
+            final raw = _decodeStoredChunk(
+              meta,
+              storedView,
+              copyIfUncompressed: true,
+            );
             result[meta.key] = cache != null ? cache.put(meta.key, raw) : raw;
           }
         }
@@ -1073,6 +1062,10 @@ final class WalPack {
     int? expectedSeq,
     bool? flush,
   }) {
+    _ensureOpen();
+    _ensureWritable();
+    RangeError.checkValueInInterval(opType, 0, 65535, 'opType');
+    RangeError.checkValueInInterval(flags, 0, 255, 'flags');
     final writer = _writerPool.acquireInstance(initialBufferSize);
     final Uint8List raw;
     try {
@@ -1200,7 +1193,14 @@ final class WalPack {
             'Base Index length (${sb.indexLength}) exceeds maxBaseIndexBytes '
             '(${_options.limits.maxBaseIndexBytes})',
           );
-        } else if (sb.tocLength > 0 || sb.hasBaseIndex) {
+        } else if (sb.entryCount == 0 &&
+            (sb.tocLength != 0 || sb.hasBaseIndex)) {
+          errors.add('Non-zero tocLength or Base Index for empty entryCount');
+        } else if (sb.entryCount > 0 && sb.tocLength == 0) {
+          errors.add(
+            'Zero tocLength for non-empty entryCount (${sb.entryCount})',
+          );
+        } else if (sb.entryCount > 0) {
           try {
             final headerLen = sb.walStartOffset - sb.tocOffset;
             final sectionBytes = await _backend.readAt(sb.tocOffset, headerLen);
@@ -1208,17 +1208,15 @@ final class WalPack {
                 ? Uint8List.sublistView(sectionBytes, 0, sb.tocLength)
                 : sectionBytes;
             List<ChunkMeta>? tocEntries;
-            if (sb.tocLength > 0) {
-              if (crc32c(tocBytes) != sb.tocCrc32) {
-                errors.add('Base TOC CRC32-C mismatch');
-              } else {
-                tocEntries = decodeToc(
-                  tocBytes,
-                  sb.entryCount,
-                  limits: _options.limits,
-                  expectedTocOffset: sb.tocOffset,
-                );
-              }
+            if (crc32c(tocBytes) != sb.tocCrc32) {
+              errors.add('Base TOC CRC32-C mismatch');
+            } else {
+              tocEntries = decodeToc(
+                tocBytes,
+                sb.entryCount,
+                limits: _options.limits,
+                expectedTocOffset: sb.tocOffset,
+              );
             }
             if (sb.hasBaseIndex) {
               final idxBytes = Uint8List.sublistView(
@@ -1343,6 +1341,25 @@ final class WalPack {
         ? Uint8List(0)
         : await _backend.readAt(meta.offset, meta.storedLength);
 
+    return _decodeStoredChunk(
+      meta,
+      stored,
+      forceVerifyChecksum: forceVerifyChecksum,
+    );
+  }
+
+  Uint8List _decodeStoredChunk(
+    ChunkMeta meta,
+    Uint8List stored, {
+    bool forceVerifyChecksum = false,
+    bool copyIfUncompressed = false,
+  }) {
+    if (meta.rawLength > _options.limits.maxChunkRawBytes) {
+      throw WalPackCorruptException(
+        'Chunk "${meta.key}" rawLength (${meta.rawLength}) exceeds '
+        'maxChunkRawBytes (${_options.limits.maxChunkRawBytes})',
+      );
+    }
     if (forceVerifyChecksum || _options.verifyChecksumOnRead) {
       final computed = crc32c(stored);
       if (computed != meta.payloadCrc32) {
@@ -1353,7 +1370,15 @@ final class WalPack {
         );
       }
     }
-
+    if (copyIfUncompressed && meta.codecId == codecIdNone) {
+      if (stored.length != meta.rawLength) {
+        throw WalPackCodecException(
+          'Raw length mismatch for uncompressed chunk: '
+          'got ${stored.length}, expected ${meta.rawLength}',
+        );
+      }
+      return Uint8List.fromList(stored);
+    }
     return _codecs.require(meta.codecId).decode(stored, meta.rawLength);
   }
 

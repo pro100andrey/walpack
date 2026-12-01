@@ -64,7 +64,7 @@ final class MemoryStorageBackend implements FastCopyStorageBackend {
     if (length == 0) {
       return Uint8List(0);
     }
-    return Uint8List.sublistView(_buffer, offset, offset + length);
+    return _buffer.sublist(offset, offset + length);
   }
 
   @override
@@ -136,10 +136,16 @@ final class MemoryStorageBackend implements FastCopyStorageBackend {
     required int destOffset,
   }) async {
     _ensureOpen();
+    if (sourceOffset < 0 || length < 0 || destOffset < 0) {
+      throw RangeError(
+        'Negative copy argument: sourceOffset=$sourceOffset, '
+        'length=$length, destOffset=$destOffset',
+      );
+    }
     if (length == 0) {
       return;
     }
-    if (sourceOffset < 0 || sourceOffset + length > _length) {
+    if (sourceOffset + length > _length) {
       throw RangeError(
         'Invalid copy range [$sourceOffset, ${sourceOffset + length}) '
         'for length $_length',

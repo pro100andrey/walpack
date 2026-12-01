@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:test/test.dart';
+import 'package:walpack/src/format/secondary_index.dart';
 import 'package:walpack/src/format/superblock.dart';
 import 'package:walpack/walpack.dart';
 
@@ -394,6 +395,113 @@ void main() {
         expect(counting.readCount - openReads, 1);
 
         await reader.close();
+      },
+    );
+
+    test(
+      'empty prefix/range/index reads return mutable maps and empty index '
+      'names are pruned cleanly',
+      () async {
+        final pack = await WalPack.inMemory();
+        await pack.putChunk(
+          'row/1',
+          _utf8('one'),
+          intIndexes: const {'score': 10},
+          stringIndexes: const {'tag': 'alpha'},
+        );
+
+        final emptyPrefix = await pack.readPrefix('missing/');
+        final emptyRange = await pack.readRange(start: 'z', end: 'zz');
+        final emptyInt = await pack.readIntIndex('score', min: 100);
+        final emptyStr = await pack.readStringIndex('tag', prefix: 'zzz');
+        expect(() => emptyPrefix['m'] = Uint8List(0), returnsNormally);
+        expect(() => emptyRange['m'] = Uint8List(0), returnsNormally);
+        expect(() => emptyInt['m'] = Uint8List(0), returnsNormally);
+        expect(() => emptyStr['m'] = Uint8List(0), returnsNormally);
+
+        expect(pack.intIndexNames, contains('score'));
+        expect(pack.stringIndexNames, contains('tag'));
+
+        // Removing the sole chunk owning an index prunes the index name right
+        // away.
+        await pack.deleteChunk('row/1');
+        expect(pack.intIndexNames, isEmpty);
+        expect(pack.stringIndexNames, isEmpty);
+        expect(pack.queryIntIndex('score'), isEmpty);
+        expect(pack.queryStringIndex('tag'), isEmpty);
+
+        // Overwriting a chunk without indexes also prunes old index names.
+        await pack.putChunk(
+          'row/2',
+          _utf8('two'),
+          intIndexes: const {'temp': 1},
+          stringIndexes: const {'label': 'beta'},
+        );
+        expect(pack.intIndexNames, equals(['temp']));
+        await pack.putChunk('row/2', _utf8('two-plain'));
+        expect(pack.intIndexNames, isEmpty);
+        expect(pack.stringIndexNames, isEmpty);
+
+        // Repeated WAL-only put+delete churn (> 600 cycles) never retains
+        // phantom tombstones or returns deleted keys.
+        for (var i = 0; i < 650; i++) {
+          await pack.putChunk(
+            'churn/$i',
+            _utf8('v$i'),
+            intIndexes: {'seq': i},
+          );
+          if (i.isEven) {
+            await pack.deleteChunk('churn/$i');
+          }
+        }
+        final oddMatches = pack.queryIntIndex('seq');
+        expect(oddMatches.length, 325);
+        expect(oddMatches.first, 'churn/1');
+        expect(oddMatches.last, 'churn/649');
+        await pack.compact();
+        expect(pack.queryIntIndex('seq').length, 325);
+        await pack.close();
+      },
+    );
+
+    test(
+      'decodeBaseIndex rejects duplicate (value, ordinal) and duplicate '
+      'ordinals in an index',
+      () {
+        const meta = ChunkMeta(
+          key: 'a',
+          kind: chunkKindData,
+          codecId: codecIdNone,
+          flags: 0,
+          offset: 64,
+          storedLength: 1,
+          rawLength: 1,
+          payloadCrc32: 0,
+          contentHash: ContentHash.zero,
+          isInWal: false,
+        );
+
+        final dupPair = encodeBaseIndex(
+          intIndexes: const [
+            (name: 'k', values: [5, 5], ordinals: [0, 0]),
+          ],
+          stringIndexes: const [],
+        );
+        expect(
+          () => decodeBaseIndex(dupPair, tocEntries: const [meta]),
+          throwsA(isA<WalPackCorruptException>()),
+        );
+
+        final dupOrdinal = encodeBaseIndex(
+          intIndexes: const [
+            (name: 'k', values: [1, 2], ordinals: [0, 0]),
+          ],
+          stringIndexes: const [],
+        );
+        expect(
+          () => decodeBaseIndex(dupOrdinal, tocEntries: const [meta]),
+          throwsA(isA<WalPackCorruptException>()),
+        );
       },
     );
   });

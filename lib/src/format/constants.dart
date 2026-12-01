@@ -1,5 +1,3 @@
-import 'package:pro_binary/pro_binary.dart';
-
 /// Current binary format version (`1`).
 const walPackFormatVersion = 1;
 
@@ -61,9 +59,6 @@ const walTrailerMagic0 = 0x43;
 const walTrailerMagic1 = 0x4F;
 const walTrailerMagic2 = 0x4D;
 const walTrailerMagic3 = 0x54;
-
-/// Length encoding byte order used across the entire `walpack` format.
-const LengthEncoding walPackDefaultEndian = .u32;
 
 /// Rounds [offset] up to the nearest 8-byte boundary.
 @pragma('vm:prefer-inline')

@@ -188,7 +188,7 @@ DecodedBaseIndex decodeBaseIndex(
         final key = tocEntries[ord].key;
         if (prevVal != null) {
           if (val < prevVal ||
-              (val == prevVal && key.compareTo(prevKey!) < 0)) {
+              (val == prevVal && key.compareTo(prevKey!) <= 0)) {
             throw WalPackCorruptException(
               'Index "$name" is not sorted at position $i',
             );
@@ -198,7 +198,13 @@ DecodedBaseIndex decodeBaseIndex(
         prevKey = key;
         values.add(val);
         keys.add(key);
-        (chunkInts[ord] ??= <String, int>{})[name] = val;
+        final perChunk = chunkInts[ord] ??= <String, int>{};
+        if (perChunk.containsKey(name)) {
+          throw WalPackCorruptException(
+            'Duplicate chunk ordinal $ord in index "$name"',
+          );
+        }
+        perChunk[name] = val;
       }
       intIndexes[name] = (values: values, keys: keys);
     }
@@ -243,7 +249,7 @@ DecodedBaseIndex decodeBaseIndex(
         final key = tocEntries[ord].key;
         if (prevVal != null) {
           final cmp = val.compareTo(prevVal);
-          if (cmp < 0 || (cmp == 0 && key.compareTo(prevKey!) < 0)) {
+          if (cmp < 0 || (cmp == 0 && key.compareTo(prevKey!) <= 0)) {
             throw WalPackCorruptException(
               'String index "$name" is not sorted at position $i',
             );
@@ -253,7 +259,13 @@ DecodedBaseIndex decodeBaseIndex(
         prevKey = key;
         values.add(val);
         keys.add(key);
-        (chunkStrings[ord] ??= <String, String>{})[name] = val;
+        final perChunk = chunkStrings[ord] ??= <String, String>{};
+        if (perChunk.containsKey(name)) {
+          throw WalPackCorruptException(
+            'Duplicate chunk ordinal $ord in string index "$name"',
+          );
+        }
+        perChunk[name] = val;
       }
       stringIndexes[name] = (values: values, keys: keys);
     }

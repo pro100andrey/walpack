@@ -61,6 +61,35 @@ Future<void> main() async {
     _expect(readSafeInt64(signedReader) == expected, 'safeInt64 JS $expected');
   }
 
+  final unsignedWriter = BinaryWriter();
+  const maxSafeJsUint = 9007199254740991;
+  writeSafeUint64(unsignedWriter, maxSafeJsUint);
+  final unsignedReader = BinaryReader(unsignedWriter.takeBytes());
+  _expect(
+    readSafeUint64(unsignedReader) == maxSafeJsUint,
+    'safeUint64 max safe int in JS',
+  );
+  var uintOverflowCaught = false;
+  try {
+    writeSafeUint64(BinaryWriter(), maxSafeJsUint + 2);
+  } on Object catch (error) {
+    uintOverflowCaught = error is RangeError;
+  }
+  _expect(uintOverflowCaught, 'writeSafeUint64 rejects > 2^53 - 1 in JS');
+
+  var uintReadOverflowCaught = false;
+  try {
+    readSafeUint64(
+      BinaryReader(Uint8List.fromList([0, 0, 0, 0, 0, 0, 0x20, 0])),
+    );
+  } on WalPackCorruptException {
+    uintReadOverflowCaught = true;
+  }
+  _expect(
+    uintReadOverflowCaught,
+    'readSafeUint64 rejects > 2^53 - 1 in JS',
+  );
+
   // 2. LZ4 roundtrip (empty, RLE, structured 64 KiB, random) in JS
   final lz4 = Lz4BlockCodec();
   final rle = Uint8List.fromList(List<int>.filled(8192, 0x41));

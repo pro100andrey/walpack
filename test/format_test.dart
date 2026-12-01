@@ -302,5 +302,83 @@ void main() {
         }
       },
     );
+
+    test(
+      'verifyIntegrity rejects inconsistent superblock entryCount/TOC flags',
+      () async {
+        Future<WalPack> openWithSuperblock(Superblock sb) async {
+          final mem = MemoryStorageBackend();
+          await mem.writeSegmentsAt(0, [encodeSuperblock(sb)]);
+          return WalPack.open(
+            backend: mem,
+            options: const WalPackOptions(readOnly: true),
+          );
+        }
+
+        // Open normally with clean empty container then swap superblock bytes
+        // directly isn't needed if verifyIntegrity accepts an inconsistent
+        // superblock; test via a small raw backend holding invalid headers:
+        final baseIdxBytes = Uint8List.fromList([0, 0]);
+        final memEmptyWithIdx = MemoryStorageBackend();
+        final badSb1 = Superblock(
+          formatVersion: walPackFormatVersion,
+          flags: superblockFlagHasBaseIndex,
+          appId: null,
+          indexCrc32: crc32c(baseIdxBytes),
+          generation: 1,
+          tocOffset: superblockSize,
+          tocLength: 0,
+          tocCrc32: 0,
+          walStartOffset: superblockSize + baseIdxBytes.length,
+          baseSeq: 0,
+          entryCount: 0,
+        );
+        await memEmptyWithIdx.writeSegmentsAt(0, [
+          encodeSuperblock(badSb1),
+          baseIdxBytes,
+        ]);
+        await expectLater(
+          () => openWithSuperblock(badSb1),
+          throwsA(isA<WalPackCorruptException>()),
+        );
+
+        // Verify directly via a container mutated cleanly? No: WalPack.open
+        // validates on load; let's mutate an open MemoryStorageBackend
+        // right before verifyIntegrity!
+        final backend = MemoryStorageBackend();
+        final pack = await WalPack.open(backend: backend);
+        const badSb2 = Superblock(
+          formatVersion: walPackFormatVersion,
+          flags: 0,
+          appId: null,
+          generation: 1,
+          tocOffset: superblockSize,
+          tocLength: 0,
+          tocCrc32: 0,
+          walStartOffset: superblockSize,
+          baseSeq: 0,
+          entryCount: 1,
+        );
+        await backend.writeSegmentsAt(0, [encodeSuperblock(badSb2)]);
+        final report2 = await pack.verifyIntegrity();
+        expect(report2.isValid, isFalse);
+        expect(
+          report2.errors.any((e) => e.contains('Zero tocLength')),
+          isTrue,
+        );
+
+        await backend.writeSegmentsAt(0, [
+          encodeSuperblock(badSb1),
+          baseIdxBytes,
+        ]);
+        final report1 = await pack.verifyIntegrity();
+        expect(report1.isValid, isFalse);
+        expect(
+          report1.errors.any((e) => e.contains('empty entryCount')),
+          isTrue,
+        );
+        await pack.close();
+      },
+    );
   });
 }

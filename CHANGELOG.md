@@ -21,8 +21,13 @@
     `sync` / `async`), Windows transient-handle support (`keepHandleOpen`),
     and 512 KiB `FastCopyStorageBackend.copyRangeTo` pass-through compaction.
 - Production hardening & cross-process coordination:
-  - `WalPackLimits` bounded decoding and structural TOC/WAL validation
-    (duplicate keys, `[64, tocOffset]` range checks, bounded strings/frames).
+  - `WalPackLimits` bounded decoding (including bounded chunked ZLib inflation
+    against oversized/zip-bomb payloads) and structural TOC/Base Index/WAL
+    validation (duplicate keys, duplicate index ordinals, `[64, tocOffset]`
+    range checks, bounded strings/frames).
+  - Isolated `MemoryStorageBackend.readAt` copies, strict bounds validation
+    across storage backends, canonicalized `AdjacentLockStrategy`, and
+    synchronized lock-registry cleanup.
   - Live partial-write rollback (`truncate(_walEndOffset)`) on failed commits.
   - Optimistic Concurrency Control (`expectedSeq` -> `CommitConflict`) and
     `GenerationAwareLockStrategy` (`TempDirLockStrategy`,

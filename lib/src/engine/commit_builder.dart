@@ -265,11 +265,21 @@ final class CommitBuilder {
     int? codecId,
     int kind = chunkKindBlob,
     int flags = 0,
+    Map<String, int>? intIndexes,
+    Map<String, String>? stringIndexes,
   }) {
     if (containsKey(key)) {
       return false;
     }
-    putChunk(key, data, codecId: codecId, kind: kind, flags: flags);
+    putChunk(
+      key,
+      data,
+      codecId: codecId,
+      kind: kind,
+      flags: flags,
+      intIndexes: intIndexes,
+      stringIndexes: stringIndexes,
+    );
     return true;
   }
 
