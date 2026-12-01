@@ -218,6 +218,69 @@ void main() {
     });
   });
 
+  group('Review follow-ups', () {
+    test('copyTo refuses to overwrite its own backend', () async {
+      final pack = await WalPack.inMemory();
+      await pack.putChunk('k', _utf8('v'));
+      await expectLater(pack.copyTo(pack.backend), throwsArgumentError);
+      expect(await pack.readChunk('k'), _utf8('v'));
+      await pack.close();
+    });
+
+    test('putChunkWith honours skipIfUnchanged', () async {
+      final pack = await WalPack.inMemory();
+      void encode(BinaryWriter w) => w.writeVarString('same');
+      await pack.putChunkWith('k', encode);
+      expect(
+        await pack.putChunkWith('k', encode, skipIfUnchanged: true),
+        isA<CommitNoOp>(),
+      );
+      await pack.close();
+    });
+
+    test('shared-memory reader follows peer compaction without sync', () async {
+      final storage = SharedMemoryStorage();
+      final (a, b) = await _twoHandles(storage);
+      for (var i = 0; i < 20; i++) {
+        await a.putChunk('k$i', _utf8('value-$i'), codecId: codecIdNone);
+      }
+      await b.sync();
+      await a.commit((tx) => tx.deletePrefix('k1'));
+      await a.compact();
+      expect(await b.readChunk('k5'), _utf8('value-5'));
+      expect(await b.readChunk('k12'), isNull);
+      await a.close();
+      await b.close();
+    });
+
+    test('negative lockTimeout is rejected', () async {
+      await expectLater(
+        WalPack.inMemory(
+          options: const WalPackOptions(lockTimeout: Duration(seconds: -1)),
+        ),
+        throwsArgumentError,
+      );
+    });
+
+    test(
+      'commitWithRetry on a read-only handle fails before reading',
+      () async {
+        final bytes = await (await WalPack.inMemory()).exportBytes();
+        final ro = await WalPack.inMemory(
+          initialBytes: bytes,
+          options: const WalPackOptions(readOnly: true),
+        );
+        var reads = 0;
+        await expectLater(
+          ro.commitWithRetry(() async => reads++, (tx, _) {}),
+          throwsA(isA<WalPackReadOnlyException>()),
+        );
+        expect(reads, 0);
+        await ro.close();
+      },
+    );
+  });
+
   group('Errors', () {
     test('app id mismatch prints (none) for containers without one', () async {
       final pack = await WalPack.inMemory();
@@ -278,6 +341,17 @@ void main() {
         dir.listSync().map((e) => e.uri.pathSegments.last),
         isNot(contains(endsWith('.tmp'))),
       );
+    });
+
+    test('concurrent backups to one path do not collide', () async {
+      final pack = await WalPack.openFile('${dir.path}/src.wpk');
+      await pack.putChunk('k', _utf8('v'));
+      final target = '${dir.path}/b.wpk';
+      await Future.wait([pack.backupToFile(target), pack.backupToFile(target)]);
+      await pack.close();
+      final copy = await WalPack.openFile(target);
+      expect(copy.keysInRange(), ['k']);
+      await copy.close();
     });
 
     test(

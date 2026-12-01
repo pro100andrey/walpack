@@ -367,7 +367,9 @@ final class WalPack {
   final _ChunkReadCache? _readCache;
   final _mutex = AsyncMutex();
   final bool _readsMustRevalidate;
-  final _watchers = <StreamController<SyncResult>>{};
+
+  /// Active `watch()` streams mapped to their timer-cancel callbacks.
+  final _watchers = <StreamController<SyncResult>, void Function()>{};
 
   /// Lock-file generation observed by the last read revalidation.
   int? _observedLockGeneration;
@@ -1170,6 +1172,7 @@ final class WalPack {
     Map<String, String>? stringIndexes,
     int? expectedSeq,
     bool? flush,
+    bool skipIfUnchanged = false,
   }) => commit(
     (tx) => tx.putChunkWith(
       key,
@@ -1180,6 +1183,7 @@ final class WalPack {
       initialBufferSize: initialBufferSize,
       intIndexes: intIndexes,
       stringIndexes: stringIndexes,
+      skipIfUnchanged: skipIfUnchanged,
     ),
     expectedSeq: expectedSeq,
     flush: flush,
@@ -1310,6 +1314,7 @@ final class WalPack {
     RangeError.checkValueInInterval(maxAttempts, 1, 1 << 30, 'maxAttempts');
     for (var attempt = 1; ; attempt++) {
       _ensureOpen();
+      _ensureWritable();
       if (_hasCrossProcessLocks) {
         await sync();
       }
@@ -1342,6 +1347,13 @@ final class WalPack {
   /// this a salvage tool. See also `backupToFile` in `walpack_io`.
   Future<void> copyTo(StorageBackend destination) => _mutex.synchronized(() {
     _ensureOpen();
+    if (identical(destination, _backend)) {
+      throw ArgumentError.value(
+        destination,
+        'destination',
+        'Cannot copy a container onto its own backend',
+      );
+    }
     return _lockStrategy.withSharedLock(() async {
       if (_hasCrossProcessLocks) {
         await _syncLocked();
@@ -1395,7 +1407,11 @@ final class WalPack {
     late final StreamController<SyncResult> controller;
 
     Future<void> tick() async {
-      if (busy || controller.isClosed) {
+      if (controller.isClosed) {
+        timer?.cancel();
+        return;
+      }
+      if (busy) {
         return;
       }
       busy = true;
@@ -1428,7 +1444,7 @@ final class WalPack {
         _watchers.remove(controller);
       },
     );
-    _watchers.add(controller);
+    _watchers[controller] = stop;
     return controller.stream;
   }
 
@@ -1660,7 +1676,9 @@ final class WalPack {
     }
     _closed = true;
     _readCache?.clear();
-    for (final watcher in _watchers.toList()) {
+    for (final MapEntry(key: watcher, value: stop)
+        in _watchers.entries.toList()) {
+      stop();
       unawaited(watcher.close());
     }
     _watchers.clear();
@@ -2197,6 +2215,9 @@ WalPackCorruptException _midWalCorruption(String corruption) =>
 void _validateOptions(WalPackOptions options, CodecRegistry codecs) {
   RangeError.checkNotNegative(options.readCacheBytes, 'readCacheBytes');
   RangeError.checkNotNegative(options.minCompressBytes, 'minCompressBytes');
+  if (options.lockTimeout case final timeout? when timeout.isNegative) {
+    throw ArgumentError.value(timeout, 'lockTimeout', 'Must not be negative');
+  }
   if (options.defaultCodecId != codecIdNone &&
       codecs[options.defaultCodecId] == null) {
     throw ArgumentError.value(

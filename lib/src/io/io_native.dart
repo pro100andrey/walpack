@@ -691,6 +691,8 @@ final class IoStorageBackend
   }
 }
 
+var _backupCounter = 0;
+
 /// File-system backups for native platforms.
 extension WalPackFileBackup on WalPack {
   /// Writes a consistent copy of this container to [path] atomically.
@@ -700,11 +702,15 @@ extension WalPackFileBackup on WalPack {
   /// either the previous file or a complete backup. Safe while other
   /// processes keep committing.
   Future<void> backupToFile(String path) async {
+    if (isClosed) {
+      throw const WalPackClosedException();
+    }
     if (backend case final IoStorageBackend io
         when _canonicalizePath(io.path) == _canonicalizePath(path)) {
       throw ArgumentError.value(path, 'path', 'Cannot back up onto itself');
     }
-    final tempPath = '$path.backup.$pid.tmp';
+    // Unique per call so concurrent backups to one path never share a temp.
+    final tempPath = '$path.backup.$pid.${_backupCounter++}.tmp';
     final tempFile = File(tempPath);
     if (tempFile.existsSync()) {
       tempFile.deleteSync();
@@ -713,18 +719,27 @@ extension WalPackFileBackup on WalPack {
       tempPath,
       createIfMissing: true,
       readOnly: false,
-      ioMode: .sync,
       keepHandleOpen: true,
     );
+    // Only the final rename needs a durable directory entry.
+    dest._needsDirectorySync = false;
     try {
       await copyTo(dest);
       await dest.close();
       await tempFile.rename(path);
       await PosixFs.syncDirectoryAsync(File(path).absolute.parent.path);
     } on Object {
-      await dest.close();
-      if (tempFile.existsSync()) {
-        tempFile.deleteSync();
+      try {
+        await dest.close();
+      } on Object {
+        // Never let cleanup errors hide the original failure or the temp.
+      }
+      try {
+        if (tempFile.existsSync()) {
+          tempFile.deleteSync();
+        }
+      } on Object {
+        // Best-effort cleanup.
       }
       rethrow;
     }
@@ -878,9 +893,16 @@ abstract base class _FileLockStrategyBase
     String lockPath, {
     required bool readOnly,
     Duration? timeout,
-  }) : _slot = _acquireLockSlot(lockPath, readOnly: readOnly),
-       _lockPath = lockPath,
-       _timeout = timeout;
+  }) : _timeout = _checkTimeout(timeout),
+       _slot = _acquireLockSlot(lockPath, readOnly: readOnly),
+       _lockPath = lockPath;
+
+  static Duration? _checkTimeout(Duration? timeout) {
+    if (timeout != null && timeout.isNegative) {
+      throw ArgumentError.value(timeout, 'timeout', 'Must not be negative');
+    }
+    return timeout;
+  }
 
   final String _lockPath;
 
@@ -1015,20 +1037,22 @@ abstract base class _FileLockStrategyBase
     FileLock mode,
     Duration timeout,
   ) async {
-    final deadline = DateTime.now().add(timeout);
+    // Monotonic clock: wall-clock jumps (NTP) must not stretch the wait.
+    final elapsed = Stopwatch()..start();
     var delay = const Duration(milliseconds: 1);
     while (true) {
-      await Future<void>.delayed(delay);
+      final remaining = timeout - elapsed.elapsed;
+      if (remaining <= Duration.zero) {
+        throw WalPackLockException(
+          'Timed out after ${timeout.inMilliseconds} ms waiting for lock '
+          '$_lockPath (another process holds it)',
+        );
+      }
+      await Future<void>.delayed(delay < remaining ? delay : remaining);
       try {
         raf.lockSync(mode);
         return;
       } on FileSystemException {
-        if (!DateTime.now().isBefore(deadline)) {
-          throw WalPackLockException(
-            'Timed out after ${timeout.inMilliseconds} ms waiting for lock '
-            '$_lockPath (another process holds it)',
-          );
-        }
         if (delay < const Duration(milliseconds: 50)) {
           delay *= 2;
         }

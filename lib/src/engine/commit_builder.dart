@@ -344,7 +344,9 @@ final class CommitBuilder {
 
   /// Encodes chunk [key] directly via a pooled `pro_binary` [BinaryWriter] and
   /// queues it in this transaction.
-  void putChunkWith(
+  ///
+  /// Returns `true` if queued (see `skipIfUnchanged` on [putChunk]).
+  bool putChunkWith(
     String key,
     void Function(BinaryWriter writer) encode, {
     int? codecId,
@@ -353,12 +355,13 @@ final class CommitBuilder {
     int initialBufferSize = 1024,
     Map<String, int>? intIndexes,
     Map<String, String>? stringIndexes,
+    bool skipIfUnchanged = false,
   }) {
     final writer = _writerPool.acquireInstance(initialBufferSize);
     try {
       encode(writer);
       final raw = writer.takeBytes(copy: true);
-      putChunk(
+      return putChunk(
         key,
         raw,
         codecId: codecId,
@@ -366,6 +369,7 @@ final class CommitBuilder {
         flags: flags,
         intIndexes: intIndexes,
         stringIndexes: stringIndexes,
+        skipIfUnchanged: skipIfUnchanged,
       );
     } finally {
       _writerPool.releaseInstance(writer);

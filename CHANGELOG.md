@@ -66,7 +66,8 @@ New APIs:
   write)` optimistic read-modify-write with `WalPackConflictException`.
 - `copyTo(StorageBackend)`, `exportBytes()`, and `backupToFile(path)`
   (`walpack_io`) for consistent copies of a live container.
-- `CommitBuilder.deletePrefix` / `deleteRange`; `putChunk(skipIfUnchanged:)`;
+- `CommitBuilder.deletePrefix` / `deleteRange`; `skipIfUnchanged:` on
+  `putChunk` / `putChunkWith`;
   `startAfter` pagination for `keysWithPrefix` / `readPrefix`.
 - `WalPackOptions.lockTimeout` (and `timeout:` on the file lock strategies).
 - `package:walpack/testing.dart` with `SharedMemoryStorage` for multi-handle

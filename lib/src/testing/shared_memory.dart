@@ -46,11 +46,18 @@ final class SharedMemoryStorage {
   LockStrategy openLock() => _SharedMemoryLock(this);
 }
 
-final class _SharedMemoryBackend implements FastCopyStorageBackend {
+/// Every view reads the shared buffer directly, so like a Windows file
+/// handle it observes a peer's compaction immediately; reporting
+/// [reopensOnEachAccess] makes `WalPack` re-validate before reads.
+final class _SharedMemoryBackend
+    implements FastCopyStorageBackend, TransientHandleStorageBackend {
   _SharedMemoryBackend(this._inner);
 
   final MemoryStorageBackend _inner;
   var _closed = false;
+
+  @override
+  bool get reopensOnEachAccess => true;
 
   void _ensureOpen() {
     if (_closed) {
