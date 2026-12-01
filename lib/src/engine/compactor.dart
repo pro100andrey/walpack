@@ -66,6 +66,7 @@ Future<CompactionOutput> compactContainer({
       defaultCodecId: options.defaultCodecId,
       minCompressBytes: options.minCompressBytes,
       writerPool: writerPool,
+      limits: options.limits,
     );
     rewrite(compactBuilder);
   }
@@ -160,13 +161,22 @@ Future<CompactionOutput> compactContainer({
         cursor += override.storedBytes.length;
       } else {
         final oldMeta = liveChunks[key]!;
-        await _streamCopyRawChunk(
-          source: backend,
-          dest: temp,
-          sourceOffset: oldMeta.offset,
-          destOffset: cursor,
-          length: oldMeta.storedLength,
-        );
+        if (backend case final FastCopyStorageBackend fastSource) {
+          await fastSource.copyRangeTo(
+            sourceOffset: oldMeta.offset,
+            length: oldMeta.storedLength,
+            dest: temp,
+            destOffset: cursor,
+          );
+        } else {
+          await _streamCopyRawChunk(
+            source: backend,
+            dest: temp,
+            sourceOffset: oldMeta.offset,
+            destOffset: cursor,
+            length: oldMeta.storedLength,
+          );
+        }
         nextMeta = oldMeta.copyForSnapshot(newOffset: cursor);
         cursor += oldMeta.storedLength;
       }

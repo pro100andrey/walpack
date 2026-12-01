@@ -204,5 +204,64 @@ void main() {
         equals(blobBytes),
       );
     });
+
+    test(
+      'buildSingleOpFrameBytes matches buildCommitFrameSegments bit-for-bit',
+      () {
+        final pool = BinaryWriterPool();
+
+        Uint8List flatten(EncodedCommitFrame frame) {
+          final out = Uint8List(frame.totalBytes);
+          var pos = 0;
+          for (final seg in frame.segments) {
+            out.setRange(pos, pos + seg.length, seg);
+            pos += seg.length;
+          }
+          return out;
+        }
+
+        for (final size in [0, 64, 4096, 8192]) {
+          final payload = Uint8List.fromList(
+            List<int>.generate(size, (i) => (i * 13 + 7) & 0xFF),
+          );
+          final fast = buildSingleOpFrameBytes(
+            seq: 9,
+            fileOffset: 128,
+            opType: 33,
+            flags: 2,
+            codecId: codecIdNone,
+            rawLength: payload.length,
+            storedBytes: payload,
+            writerPool: pool,
+          );
+          final generic = buildCommitFrameSegments(
+            seq: 9,
+            fileOffset: 128,
+            ops: [
+              PendingOpWrite(
+                opType: 33,
+                flags: 2,
+                codecId: codecIdNone,
+                rawLength: payload.length,
+                storedBytes: payload,
+              ),
+            ],
+            puts: const [],
+            deletes: const [],
+            writerPool: pool,
+          );
+
+          expect(
+            flatten(fast),
+            equals(flatten(generic)),
+            reason: 'size=$size',
+          );
+          expect(
+            fast.frame.ops.single.fileOffset,
+            generic.frame.ops.single.fileOffset,
+          );
+        }
+      },
+    );
   });
 }

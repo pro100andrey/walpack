@@ -25,6 +25,7 @@ int xxh32(
   var h32 = 0;
 
   if (length >= 16) {
+    final bd = ByteData.sublistView(data);
     var v1 = (seed + _prime1 + _prime2) & 0xFFFFFFFF;
     var v2 = (seed + _prime2) & 0xFFFFFFFF;
     var v3 = seed & 0xFFFFFFFF;
@@ -32,26 +33,30 @@ int xxh32(
 
     final limit = stop - 15;
     while (i < limit) {
-      v1 = _round(v1, _readU32Le(data, i));
-      v2 = _round(v2, _readU32Le(data, i + 4));
-      v3 = _round(v3, _readU32Le(data, i + 8));
-      v4 = _round(v4, _readU32Le(data, i + 12));
+      v1 = _round(v1, bd.getUint32(i, .little));
+      v2 = _round(v2, bd.getUint32(i + 4, .little));
+      v3 = _round(v3, bd.getUint32(i + 8, .little));
+      v4 = _round(v4, bd.getUint32(i + 12, .little));
       i += 16;
     }
 
     h32 =
         (_rotl32(v1, 1) + _rotl32(v2, 7) + _rotl32(v3, 12) + _rotl32(v4, 18)) &
         0xFFFFFFFF;
+    h32 = (h32 + length) & 0xFFFFFFFF;
+
+    while (i + 4 <= stop) {
+      h32 = (h32 + _mul32(bd.getUint32(i, .little), _prime3)) & 0xFFFFFFFF;
+      h32 = _mul32(_rotl32(h32, 17), _prime4);
+      i += 4;
+    }
   } else {
-    h32 = (seed + _prime5) & 0xFFFFFFFF;
-  }
-
-  h32 = (h32 + length) & 0xFFFFFFFF;
-
-  while (i + 4 <= stop) {
-    h32 = (h32 + _mul32(_readU32Le(data, i), _prime3)) & 0xFFFFFFFF;
-    h32 = _mul32(_rotl32(h32, 17), _prime4);
-    i += 4;
+    h32 = (seed + _prime5 + length) & 0xFFFFFFFF;
+    while (i + 4 <= stop) {
+      h32 = (h32 + _mul32(_readU32Le(data, i), _prime3)) & 0xFFFFFFFF;
+      h32 = _mul32(_rotl32(h32, 17), _prime4);
+      i += 4;
+    }
   }
 
   while (i < stop) {

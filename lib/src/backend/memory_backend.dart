@@ -5,7 +5,7 @@ import 'storage_backend.dart';
 /// Fast, pure-Dart in-memory [StorageBackend] backed by a growable [Uint8List].
 ///
 /// Works identically across Native VM, WASM, and Web targets.
-final class MemoryStorageBackend implements StorageBackend {
+final class MemoryStorageBackend implements FastCopyStorageBackend {
   /// Creates an empty [MemoryStorageBackend] with [initialCapacity].
   MemoryStorageBackend({int initialCapacity = 4096})
     : _buffer = Uint8List(initialCapacity < 64 ? 64 : initialCapacity),
@@ -126,6 +126,29 @@ final class MemoryStorageBackend implements StorageBackend {
     await buildTemp(temp);
     _buffer = temp._buffer;
     _length = temp._length;
+  }
+
+  @override
+  Future<void> copyRangeTo({
+    required int sourceOffset,
+    required int length,
+    required StorageBackend dest,
+    required int destOffset,
+  }) async {
+    _ensureOpen();
+    if (length == 0) {
+      return;
+    }
+    if (sourceOffset < 0 || sourceOffset + length > _length) {
+      throw RangeError(
+        'Invalid copy range [$sourceOffset, ${sourceOffset + length}) '
+        'for length $_length',
+      );
+    }
+    await dest.writeSegmentsAt(
+      destOffset,
+      [Uint8List.sublistView(_buffer, sourceOffset, sourceOffset + length)],
+    );
   }
 
   @override

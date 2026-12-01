@@ -3,5 +3,5 @@
 library;
 
 export 'src/io/io_native.dart'
-    show AdjacentLockStrategy, IoStorageBackend, TempDirLockStrategy;
+    show AdjacentLockStrategy, IoMode, IoStorageBackend, TempDirLockStrategy;
 export 'src/io/platform_codecs_io.dart' show ZLibChunkCodec;

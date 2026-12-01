@@ -6,6 +6,10 @@ const _crc32cPoly = 0x82F63B78;
 /// Initial running CRC32-C accumulator value (pre-inversion).
 const crc32cInitial = 0xFFFFFFFF;
 
+/// Minimum slice length for wrapping with [ByteData.sublistView] in the
+/// slicing-by-8 loop so tiny header checks remain zero-allocation.
+const _byteDataThreshold = 32;
+
 /// Lazily initialized 8x256 lookup tables for slicing-by-8 CRC32-C.
 final List<Uint32List> _tables = _buildTables();
 
@@ -43,7 +47,8 @@ List<Uint32List> _buildTables() {
 
 /// Computes the CRC32-C (Castagnoli) checksum of `data[start .. end]`.
 ///
-/// Uses slicing-by-8 table lookup for high throughput with zero allocations.
+/// Uses slicing-by-8 lookup combined with unaligned 32-bit word loads on larger
+/// buffers for high AOT throughput.
 @pragma('vm:prefer-inline')
 int crc32c(Uint8List data, [int start = 0, int? end]) =>
     crc32cFinalize(crc32cUpdate(crc32cInitial, data, start, end));
@@ -68,31 +73,51 @@ int crc32cUpdate(int crc, Uint8List data, [int start = 0, int? end]) {
   final t6 = _tables[6];
   final t7 = _tables[7];
 
-  // Slicing-by-8 main loop (8 bytes per iteration, zero ByteData allocation).
-  final fastEnd = stop - 7;
-  while (i < fastEnd) {
-    final lo =
-        (data[i] |
-            (data[i + 1] << 8) |
-            (data[i + 2] << 16) |
-            (data[i + 3] << 24)) ^
-        acc;
-    final hi =
-        data[i + 4] |
-        (data[i + 5] << 8) |
-        (data[i + 6] << 16) |
-        (data[i + 7] << 24);
+  final length = stop - start;
+  if (length >= _byteDataThreshold) {
+    final bd = ByteData.sublistView(data);
+    final fastEnd = stop - 7;
+    while (i < fastEnd) {
+      final lo = bd.getUint32(i, .little) ^ acc;
+      final hi = bd.getUint32(i + 4, .little);
 
-    acc =
-        t7[lo & 0xFF] ^
-        t6[(lo >>> 8) & 0xFF] ^
-        t5[(lo >>> 16) & 0xFF] ^
-        t4[(lo >>> 24) & 0xFF] ^
-        t3[hi & 0xFF] ^
-        t2[(hi >>> 8) & 0xFF] ^
-        t1[(hi >>> 16) & 0xFF] ^
-        t0[(hi >>> 24) & 0xFF];
-    i += 8;
+      acc =
+          t7[lo & 0xFF] ^
+          t6[(lo >>> 8) & 0xFF] ^
+          t5[(lo >>> 16) & 0xFF] ^
+          t4[(lo >>> 24) & 0xFF] ^
+          t3[hi & 0xFF] ^
+          t2[(hi >>> 8) & 0xFF] ^
+          t1[(hi >>> 16) & 0xFF] ^
+          t0[(hi >>> 24) & 0xFF];
+      i += 8;
+    }
+  } else {
+    final fastEnd = stop - 7;
+    while (i < fastEnd) {
+      final lo =
+          (data[i] |
+              (data[i + 1] << 8) |
+              (data[i + 2] << 16) |
+              (data[i + 3] << 24)) ^
+          acc;
+      final hi =
+          data[i + 4] |
+          (data[i + 5] << 8) |
+          (data[i + 6] << 16) |
+          (data[i + 7] << 24);
+
+      acc =
+          t7[lo & 0xFF] ^
+          t6[(lo >>> 8) & 0xFF] ^
+          t5[(lo >>> 16) & 0xFF] ^
+          t4[(lo >>> 24) & 0xFF] ^
+          t3[hi & 0xFF] ^
+          t2[(hi >>> 8) & 0xFF] ^
+          t1[(hi >>> 16) & 0xFF] ^
+          t0[(hi >>> 24) & 0xFF];
+      i += 8;
+    }
   }
 
   // Scalar tail (0..7 bytes).

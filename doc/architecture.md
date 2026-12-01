@@ -32,24 +32,32 @@ Instead of rewriting a multi-megabyte file on every edit or running full SQL B-T
 - **Large reads stay lazy:** Opening a 50+ MiB container reads only the 64-byte Superblock, the compact Base TOC, and WAL frame headers/metadata sections. Large asset/page payloads (`> 64 KiB`) are skipped via `seek` until requested by `readChunk(key)`.
 - **Incremental writes stay O(1):** Every commit appends one self-contained, CRC32-C-sealed `CommitFrame` to EOF. Unrelated snapshot pages are never touched.
 
-### 2. Scatter-Gather Zero-Copy Write Path via `pro_binary`
-During commit serialization (`buildCommitFrameSegments`):
+### 2. Scatter-Gather Zero-Copy & Fast Paths (`pro_binary` + `IoMode`)
+During multi-item transaction serialization (`buildCommitFrameSegments`):
 1. Fixed-size metadata fields reserve `dataRelOffset` placeholders, then backpatch exact payload offsets using `pro_binary`'s random-access `setUint32` in a single pass.
 2. Large chunk/blob payloads are attached using `BinaryWriter.writeView(...)` + `takeChunks()` — borrowed `Uint8List` buffers are never flattened into an extra intermediate allocation.
-3. On native disk (`IoStorageBackend`), small header/index segments (`<= 4 KiB`) are coalesced into a single syscall buffer while payloads `> 4 KiB` write directly from their source view.
+3. For single-delta appends (`appendOp` / `appendOpWith`), `buildSingleOpFrameBytes` bypasses `CommitBuilder` map/list allocations and encodes directly into one pooled `BinaryWriter` buffer.
+4. On native disk (`IoStorageBackend`):
+   - `_knownPos` tracks the file descriptor cursor to elide redundant `setPosition` syscalls during sequential WAL appends and streamed reads.
+   - `IoMode.hybrid` (default) executes small reads/writes (`<= 64 KiB`) synchronously on the calling isolate to avoid Dart VM I/O thread-pool roundtrips while delegating large transfers and `flush()` cleanly (or opt into `IoMode.sync` / `IoMode.async`).
+   - Small adjacent write segments (`<= 4 KiB`) coalesce into a staging buffer while large payloads write directly from their source view.
+   - `FastCopyStorageBackend.copyRangeTo` streams unchanged chunks during compaction through a reusable 512 KiB pass-through buffer.
 
-### 3. Multi-Process Coordination (`AsyncMutex` + `LockStrategy`)
+### 3. Multi-Process Coordination (`AsyncMutex` + `GenerationAwareLockStrategy`)
 Sharing a single `.wpk` file across independent OS processes (e.g. GUI Editor + CLI + MCP agent) requires surviving `rename()` inode swaps during compaction:
-- **In-process:** `AsyncMutex` serializes operations per `WalPack` handle, and native file-lock strategies additionally share an isolate-wide mutex per canonical lock path so multiple handles within one isolate obey strict FIFO ordering under POSIX `fcntl`.
+- **In-process:** `AsyncMutex` serializes operations per `WalPack` handle, and native file-lock strategies additionally share an isolate-wide mutex per canonical lock path so multiple handles within one isolate obey strict FIFO ordering under POSIX `fcntl`. Keep access on one owning isolate per process (or in separate OS processes) because closing any duplicate descriptor in a process releases POSIX `fcntl` locks held by that process.
 - **Cross-process:**
-  - `TempDirLockStrategy` (default for `openFile`) creates a tiny 0-byte lock file in `$XDG_RUNTIME_DIR/walpack_locks/` (or `Directory.systemTemp`). The project directory contains **only** the single `.wpk` container file, and the lock inode never changes when `compact()` replaces the container file via `rename()`.
+  - `TempDirLockStrategy` (default for `openFile`) creates a tiny lock file in `$XDG_RUNTIME_DIR/walpack_locks/` (or `Directory.systemTemp`). The project directory contains **only** the single `.wpk` container file, and the lock inode never changes when `compact()` replaces the container file via `rename()`.
   - `AdjacentLockStrategy` places `<file>.lock` alongside the container for shared/network filesystems.
-  - `NoLockStrategy` removes locking overhead for single-owner in-memory/Web containers.
+  - Both file-lock strategies implement `GenerationAwareLockStrategy`, storing the 8-byte compaction `generation` directly inside the lock file and using a non-blocking `lockSync` fast path (falling back to async `raf.lock` on contention).
+  - On Windows (`keepHandleOpen: false` by default), `IoStorageBackend` closes data descriptors between operations so external `compact()` `rename()` calls do not hit sharing violations; callers still use `sync()` after external compactions.
+  - `NoLockStrategy` removes locking overhead for single-owner in-memory/Web or exclusive disk containers.
 
-### 4. Incremental `sync()` and Optimistic Concurrency Control (OCC)
+### 4. Incremental `sync()`, `WalPackLimits`, and Recovery
 Each handle remembers `(generation, walEndOffset, lastSeq)`:
-- On `sync()` (or `commit(expectedSeq: ...)`), if `generation` matches on disk, `walpack` seeks directly to `walEndOffset` and parses **only** newly appended bytes (`SyncAppended`).
-- If another process compacted the file (`generation != diskGeneration`), `walpack` reopens the new inode (`reopen()`) and reloads the compacted snapshot cleanly (`SyncCompacted`).
+- On `sync()` (or `commit(expectedSeq: ...)`), `GenerationAwareLockStrategy` readers inspect the lock-file generation without reopening data descriptors unless `generation` actually changed (`SyncCompacted`). When unchanged, `sync()` checks EOF length and seeks directly to `walEndOffset` (`SyncAppended` or `SyncUpToDate`). If `fileLength < _walEndOffset` unexpectedly, `_syncLocked` forces a descriptor reopen before declaring corruption.
+- `WalPackLimits` caps TOC sizes, entry counts, key lengths, WAL metadata headers, frame payloads, and uncompressed chunk sizes (`WalPackLimits.standard()`), rejecting duplicate keys and out-of-range TOC chunk spans before large buffer allocations.
+- Failed `writeSegmentsAt` / `flush` writes inside a live commit trigger immediate best-effort `truncate(_walEndOffset)` rollback so subsequent commits in the same process stay on clean byte boundaries, while pure `dart:io` relies on `flush()` prior to atomic `rename()` (without OS-specific `fsync(dirfd)` unless provided by a custom backend).
 - Callers passing `expectedSeq` receive `CommitConflict(missingFrames, wasCompacted)` without losing external edits or corrupting the file.
 
 ### 5. Deterministic Fault Injection & Custom Backends

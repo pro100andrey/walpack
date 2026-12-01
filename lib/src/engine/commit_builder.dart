@@ -4,9 +4,84 @@ import 'package:pro_binary/pro_binary.dart';
 
 import '../codec/chunk_codec.dart';
 import '../format/constants.dart';
+import '../format/limits.dart';
 import '../format/wal_frame.dart';
 import '../integrity/content_hash.dart';
 import '../integrity/crc32c.dart';
+
+void _validateKeyAndSize({
+  required String key,
+  required int byteLength,
+  required int kind,
+  required int flags,
+  required WalPackLimits limits,
+}) {
+  if (key.isEmpty || key.length > limits.maxKeyLength) {
+    throw ArgumentError.value(
+      key,
+      'key',
+      'Chunk key length must be in 1..${limits.maxKeyLength}',
+    );
+  }
+  if (byteLength > limits.maxChunkRawBytes) {
+    throw ArgumentError.value(
+      byteLength,
+      'data',
+      'Payload size ($byteLength) exceeds maxChunkRawBytes '
+          '(${limits.maxChunkRawBytes})',
+    );
+  }
+  RangeError.checkValueInInterval(kind, 0, 255, 'kind');
+  RangeError.checkValueInInterval(flags, 0, 65535, 'flags');
+}
+
+PendingChunkPut _encodeChunkPut({
+  required String key,
+  required Uint8List data,
+  required int? codecId,
+  required int defaultCodecId,
+  required int kind,
+  required int flags,
+  required int minCompressBytes,
+  required CodecRegistry codecs,
+  required WalPackLimits limits,
+}) {
+  _validateKeyAndSize(
+    key: key,
+    byteLength: data.length,
+    kind: kind,
+    flags: flags,
+    limits: limits,
+  );
+
+  final requestedCodec = codecId ?? defaultCodecId;
+  var actualCodec = codecIdNone;
+  var storedBytes = data;
+
+  if (requestedCodec != codecIdNone && data.length >= minCompressBytes) {
+    final encoded = codecs.require(requestedCodec).encode(data);
+    if (encoded.length < data.length) {
+      actualCodec = requestedCodec;
+      storedBytes = encoded;
+    }
+  }
+
+  final payloadCrc = crc32c(storedBytes);
+  final contentHash = actualCodec == codecIdNone
+      ? ContentHash.compute(data, knownCrc32c: payloadCrc)
+      : ContentHash.compute(data);
+
+  return PendingChunkPut(
+    key: key,
+    kind: kind,
+    codecId: actualCodec,
+    flags: flags,
+    rawLength: data.length,
+    payloadCrc32: payloadCrc,
+    contentHash: contentHash,
+    storedBytes: storedBytes,
+  );
+}
 
 /// Builder passed to `WalPack.commit()` for queueing atomic chunk puts, chunk
 /// deletions, and WAL operation deltas within a single transaction frame.
@@ -18,17 +93,20 @@ final class CommitBuilder {
     required int minCompressBytes,
     required BinaryWriterPool writerPool,
     required bool Function(String key) existingKeyLookup,
+    WalPackLimits limits = const WalPackLimits.standard(),
   }) : _codecs = codecs,
        _defaultCodecId = defaultCodecId,
        _minCompressBytes = minCompressBytes,
        _writerPool = writerPool,
-       _existingKeyLookup = existingKeyLookup;
+       _existingKeyLookup = existingKeyLookup,
+       _limits = limits;
 
   final CodecRegistry _codecs;
   final int _defaultCodecId;
   final int _minCompressBytes;
   final BinaryWriterPool _writerPool;
   final bool Function(String key) _existingKeyLookup;
+  final WalPackLimits _limits;
 
   final Map<String, PendingChunkPut> _puts = {};
   final Set<String> _deletes = {};
@@ -71,41 +149,19 @@ final class CommitBuilder {
     int kind = chunkKindData,
     int flags = 0,
   }) {
-    if (key.isEmpty) {
-      throw ArgumentError.value(key, 'key', 'Chunk key must not be empty');
-    }
-    RangeError.checkValueInInterval(kind, 0, 255, 'kind');
-    RangeError.checkValueInInterval(flags, 0, 65535, 'flags');
-
-    final requestedCodec = codecId ?? _defaultCodecId;
-    var actualCodec = codecIdNone;
-    var storedBytes = data;
-
-    if (requestedCodec != codecIdNone && data.length >= _minCompressBytes) {
-      final codec = _codecs.require(requestedCodec);
-      final encoded = codec.encode(data);
-      if (encoded.length < data.length) {
-        actualCodec = requestedCodec;
-        storedBytes = encoded;
-      }
-    }
-
-    final payloadCrc = crc32c(storedBytes);
-    final contentHash = actualCodec == codecIdNone
-        ? ContentHash.compute(data, knownCrc32c: payloadCrc)
-        : ContentHash.compute(data);
-
-    _deletes.remove(key);
-    _puts[key] = PendingChunkPut(
+    final entry = _encodeChunkPut(
       key: key,
+      data: data,
+      codecId: codecId,
+      defaultCodecId: _defaultCodecId,
       kind: kind,
-      codecId: actualCodec,
       flags: flags,
-      rawLength: data.length,
-      payloadCrc32: payloadCrc,
-      contentHash: contentHash,
-      storedBytes: storedBytes,
+      minCompressBytes: _minCompressBytes,
+      codecs: _codecs,
+      limits: _limits,
     );
+    _deletes.remove(key);
+    _puts[key] = entry;
   }
 
   /// Encodes chunk [key] directly via a pooled `pro_binary` [BinaryWriter] and
@@ -149,8 +205,12 @@ final class CommitBuilder {
 
   /// Marks chunk [key] for deletion in this transaction.
   void deleteChunk(String key) {
-    if (key.isEmpty) {
-      throw ArgumentError.value(key, 'key', 'Chunk key must not be empty');
+    if (key.isEmpty || key.length > _limits.maxKeyLength) {
+      throw ArgumentError.value(
+        key,
+        'key',
+        'Chunk key length must be in 1..${_limits.maxKeyLength}',
+      );
     }
     _puts.remove(key);
     _deletes.add(key);
@@ -165,6 +225,14 @@ final class CommitBuilder {
   }) {
     RangeError.checkValueInInterval(opType, 0, 65535, 'opType');
     RangeError.checkValueInInterval(flags, 0, 255, 'flags');
+    if (payload.length > _limits.maxChunkRawBytes) {
+      throw ArgumentError.value(
+        payload.length,
+        'payload',
+        'Op payload (${payload.length}) exceeds maxChunkRawBytes '
+            '(${_limits.maxChunkRawBytes})',
+      );
+    }
 
     var actualCodec = codecIdNone;
     var storedBytes = payload;
@@ -221,15 +289,18 @@ final class CompactBuilder {
     required int defaultCodecId,
     required int minCompressBytes,
     required BinaryWriterPool writerPool,
+    WalPackLimits limits = const WalPackLimits.standard(),
   }) : _codecs = codecs,
        _defaultCodecId = defaultCodecId,
        _minCompressBytes = minCompressBytes,
-       _writerPool = writerPool;
+       _writerPool = writerPool,
+       _limits = limits;
 
   final CodecRegistry _codecs;
   final int _defaultCodecId;
   final int _minCompressBytes;
   final BinaryWriterPool _writerPool;
+  final WalPackLimits _limits;
 
   final _overrides = <String, PendingChunkPut>{};
   final Set<String> _deletes = {};
@@ -248,40 +319,19 @@ final class CompactBuilder {
     int kind = chunkKindData,
     int flags = 0,
   }) {
-    if (key.isEmpty) {
-      throw ArgumentError.value(key, 'key', 'Chunk key must not be empty');
-    }
-    RangeError.checkValueInInterval(kind, 0, 255, 'kind');
-    RangeError.checkValueInInterval(flags, 0, 65535, 'flags');
-
-    final requestedCodec = codecId ?? _defaultCodecId;
-    var actualCodec = codecIdNone;
-    var storedBytes = data;
-
-    if (requestedCodec != codecIdNone && data.length >= _minCompressBytes) {
-      final encoded = _codecs.require(requestedCodec).encode(data);
-      if (encoded.length < data.length) {
-        actualCodec = requestedCodec;
-        storedBytes = encoded;
-      }
-    }
-
-    final payloadCrc = crc32c(storedBytes);
-    final contentHash = actualCodec == codecIdNone
-        ? ContentHash.compute(data, knownCrc32c: payloadCrc)
-        : ContentHash.compute(data);
-
-    _deletes.remove(key);
-    _overrides[key] = PendingChunkPut(
+    final entry = _encodeChunkPut(
       key: key,
+      data: data,
+      codecId: codecId,
+      defaultCodecId: _defaultCodecId,
       kind: kind,
-      codecId: actualCodec,
       flags: flags,
-      rawLength: data.length,
-      payloadCrc32: payloadCrc,
-      contentHash: contentHash,
-      storedBytes: storedBytes,
+      minCompressBytes: _minCompressBytes,
+      codecs: _codecs,
+      limits: _limits,
     );
+    _deletes.remove(key);
+    _overrides[key] = entry;
   }
 
   /// Encodes chunk [key] via a pooled `pro_binary` [BinaryWriter] into the
@@ -311,8 +361,12 @@ final class CompactBuilder {
 
   /// Removes chunk [key] from the compacted snapshot.
   void deleteChunk(String key) {
-    if (key.isEmpty) {
-      throw ArgumentError.value(key, 'key', 'Chunk key must not be empty');
+    if (key.isEmpty || key.length > _limits.maxKeyLength) {
+      throw ArgumentError.value(
+        key,
+        'key',
+        'Chunk key length must be in 1..${_limits.maxKeyLength}',
+      );
     }
     _overrides.remove(key);
     _deletes.add(key);

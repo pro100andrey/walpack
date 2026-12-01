@@ -3,6 +3,7 @@ import 'package:pro_binary/pro_binary.dart';
 
 import '../backend/storage_backend.dart';
 import '../codec/chunk_codec.dart';
+import '../format/limits.dart';
 
 /// Controls when `WalPack` automatically triggers Copy-on-Write compaction.
 @immutable
@@ -72,6 +73,7 @@ final class WalPackOptions {
     this.codecs,
     this.lockStrategy,
     this.compactionPolicy = const CompactionPolicy.manual(),
+    this.limits = const WalPackLimits.standard(),
     this.writerPool,
   });
 
@@ -117,6 +119,9 @@ final class WalPackOptions {
 
   /// Automatic compaction policy evaluated after commits.
   final CompactionPolicy compactionPolicy;
+
+  /// Safety bounds enforced against malformed or oversized container payloads.
+  final WalPackLimits limits;
 
   /// Optional custom [BinaryWriterPool] for encoding metadata and typed chunks.
   final BinaryWriterPool? writerPool;
@@ -168,6 +173,13 @@ final class WalPackStats {
 
   /// Total incomplete/torn WAL tail bytes discarded during open or sync.
   final int recoveredTornBytes;
+
+  @override
+  String toString() =>
+      'WalPackStats(gen: $generation, baseSeq: $baseSeq, lastSeq: $lastSeq, '
+      'totalBytes: $totalBytes, walBytes: $walBytes, '
+      'chunks: $chunkCount, walFrames: $walFrameCount, '
+      'recoveredTornBytes: $recoveredTornBytes)';
 }
 
 /// Result of a full structural and checksum verification pass via
@@ -194,4 +206,11 @@ final class WalPackVerification {
 
   /// Diagnostic messages for every integrity issue discovered (empty if valid).
   final List<String> errors;
+
+  @override
+  String toString() =>
+      'WalPackVerification(isValid: $isValid, '
+      'verifiedChunks: $verifiedChunks, '
+      'verifiedWalFrames: $verifiedWalFrames, '
+      'errors: ${errors.length})';
 }

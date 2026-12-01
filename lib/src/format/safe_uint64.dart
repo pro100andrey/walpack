@@ -2,6 +2,8 @@ import 'dart:typed_data';
 
 import 'package:pro_binary/pro_binary.dart';
 
+import '../errors.dart';
+
 const bool _isJs = identical(0, 0.0);
 const _twoPow32 = 4294967296;
 
@@ -46,4 +48,24 @@ int readSafeUint64(BinaryReader reader) {
 @pragma('dart2js:tryInline')
 void backpatchUint32Le(BinaryWriter writer, int position, int value) {
   writer.setUint32(position, value, Endian.little);
+}
+
+/// Reads a `VarString` key while enforcing [maxKeyLength] BEFORE allocating or
+/// decoding a multi-megabyte UTF-8 buffer.
+String readBoundedVarString(BinaryReader reader, int maxKeyLength) {
+  final byteLen = reader.readVarUint();
+  if (byteLen <= 0 ||
+      byteLen > maxKeyLength * 4 ||
+      byteLen > reader.availableBytes) {
+    throw WalPackCorruptException(
+      'Key byte length ($byteLen) exceeds limit or buffer bounds',
+    );
+  }
+  final key = reader.readString(byteLen);
+  if (key.isEmpty || key.length > maxKeyLength) {
+    throw WalPackCorruptException(
+      'Invalid key length (${key.length}, max: $maxKeyLength)',
+    );
+  }
+  return key;
 }

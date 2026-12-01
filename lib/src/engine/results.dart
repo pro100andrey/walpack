@@ -26,6 +26,12 @@ final class CommitCommitted extends CommitResult {
 
   /// Indexed frame metadata for the committed transaction.
   final WalFrame frame;
+
+  @override
+  String toString() =>
+      'CommitCommitted(seq: $seq, frameBytes: $frameBytes, '
+      'ops: ${frame.ops.length}, puts: ${frame.putChunks.length}, '
+      'deletes: ${frame.deletedKeys.length})';
 }
 
 /// Returned when a commit builder queued no puts, deletes, or ops.
@@ -35,6 +41,9 @@ final class CommitNoOp extends CommitResult {
 
   /// Current sequence number (unchanged).
   final int seq;
+
+  @override
+  String toString() => 'CommitNoOp(seq: $seq)';
 }
 
 /// Returned when `expectedSeq` did not match the latest sequence on storage due
@@ -61,6 +70,11 @@ final class CommitConflict extends CommitResult {
 
   /// `true` if an external process ran `compact()` while this handle lagged.
   final bool wasCompacted;
+
+  @override
+  String toString() =>
+      'CommitConflict(expectedSeq: $expectedSeq, actualSeq: $actualSeq, '
+      'missingFrames: ${missingFrames.length}, wasCompacted: $wasCompacted)';
 }
 
 /// Outcome returned by `WalPack.sync()`.
@@ -77,6 +91,9 @@ final class SyncUpToDate extends SyncResult {
 
   /// Current sequence number.
   final int seq;
+
+  @override
+  String toString() => 'SyncUpToDate(seq: $seq)';
 }
 
 /// Returned when external appends were incrementally applied from the WAL tail
@@ -97,6 +114,11 @@ final class SyncAppended extends SyncResult {
 
   /// New WAL frames appended since [fromSeq].
   final List<WalFrame> frames;
+
+  @override
+  String toString() =>
+      'SyncAppended(fromSeq: $fromSeq, toSeq: $toSeq, '
+      'frames: ${frames.length})';
 }
 
 /// Returned when an external process replaced the container via compaction,
@@ -110,4 +132,7 @@ final class SyncCompacted extends SyncResult {
 
   /// Latest sequence number after reloading.
   final int seq;
+
+  @override
+  String toString() => 'SyncCompacted(generation: $generation, seq: $seq)';
 }

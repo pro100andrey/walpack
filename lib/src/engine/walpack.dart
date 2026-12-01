@@ -8,6 +8,7 @@ import '../backend/storage_backend.dart';
 import '../codec/chunk_codec.dart';
 import '../errors.dart';
 import '../format/constants.dart';
+import '../format/limits.dart';
 import '../format/superblock.dart';
 import '../format/toc.dart';
 import '../format/wal_frame.dart';
@@ -99,6 +100,7 @@ final class WalPack {
   }) async {
     final codecs = options.codecs ?? CodecRegistry.standard();
     final lockStrategy = options.lockStrategy ?? const NoLockStrategy();
+    final hasCrossProcessLocks = lockStrategy is! NoLockStrategy;
     final writerPool = options.writerPool ?? BinaryWriterPool.global;
     final resolvedOptions = _resolveOptions(
       options,
@@ -117,62 +119,129 @@ final class WalPack {
     var fileLength = await backend.length();
     if (fileLength == 0) {
       if (options.readOnly || !options.createIfMissing) {
-        throw WalPackCorruptException(
-          options.readOnly
-              ? 'Cannot initialize empty container in read-only mode'
-              : 'Container is empty and createIfMissing is false',
-        );
-      }
-      await lockStrategy.withExclusiveLock(() async {
-        fileLength = await backend.length();
-        if (fileLength == 0) {
-          final initialSb = Superblock.initial(appId: options.appId);
-          final writer = writerPool.acquireInstance(superblockSize);
-          final Uint8List sbBytes;
-          try {
-            sbBytes = encodeSuperblock(initialSb, writer: writer);
-          } finally {
-            writerPool.releaseInstance(writer);
-          }
-          await backend.writeSegmentsAt(0, [sbBytes]);
-          await backend.flush();
-          fileLength = superblockSize;
+        if (hasCrossProcessLocks) {
+          fileLength = await lockStrategy.withSharedLock(() async {
+            await backend.reopen();
+            return backend.length();
+          });
         }
-      });
+        if (fileLength == 0) {
+          throw WalPackCorruptException(
+            options.readOnly
+                ? 'Cannot initialize empty container in read-only mode'
+                : 'Container is empty and createIfMissing is false',
+          );
+        }
+      }
+      if (fileLength == 0) {
+        await lockStrategy.withExclusiveLock(() async {
+          if (hasCrossProcessLocks) {
+            await backend.reopen();
+          }
+          fileLength = await backend.length();
+          if (fileLength == 0) {
+            final initialSb = Superblock.initial(appId: options.appId);
+            final writer = writerPool.acquireInstance(superblockSize);
+            final Uint8List sbBytes;
+            try {
+              sbBytes = encodeSuperblock(initialSb, writer: writer);
+            } finally {
+              writerPool.releaseInstance(writer);
+            }
+            await backend.writeSegmentsAt(0, [sbBytes]);
+            await backend.flush();
+            if (lockStrategy case final GenerationAwareLockStrategy genLock) {
+              genLock.writeGenerationSync(initialSb.generation);
+            }
+            fileLength = superblockSize;
+          }
+        });
+      }
     }
 
-    var loaded = await lockStrategy.withSharedLock(
-      () => _loadFullFromBackend(
+    var lockGenNeedsSync = false;
+    var loaded = await lockStrategy.withSharedLock(() async {
+      if (hasCrossProcessLocks) {
+        await backend.reopen();
+      }
+      final res = await _loadFullFromBackend(
         backend: backend,
         expectedAppId: options.expectedAppId,
         autoRecoverTornTail: options.autoRecoverTornTail,
-      ),
-    );
+        limits: options.limits,
+      );
+      if (!options.readOnly &&
+          lockStrategy is GenerationAwareLockStrategy &&
+          lockStrategy.readGenerationSync() != res.superblock.generation) {
+        lockGenNeedsSync = true;
+      }
+      return res;
+    });
 
     var recoveredTorn = 0;
     if (loaded.scan.hadTornTail) {
       recoveredTorn = loaded.scan.tornBytes;
       if (!options.readOnly) {
         loaded = await lockStrategy.withExclusiveLock(() async {
+          if (hasCrossProcessLocks) {
+            await backend.reopen();
+          }
           final latestLen = await backend.length();
           final recheck = await _loadFullFromBackend(
             backend: backend,
             expectedAppId: options.expectedAppId,
             autoRecoverTornTail: options.autoRecoverTornTail,
+            limits: options.limits,
           );
+          recoveredTorn = recheck.scan.tornBytes;
           if (recheck.scan.hadTornTail &&
               recheck.scan.validEndOffset < latestLen) {
             await backend.truncate(recheck.scan.validEndOffset);
             await backend.flush();
-            return _loadFullFromBackend(
+            final reloaded = await _loadFullFromBackend(
               backend: backend,
               expectedAppId: options.expectedAppId,
               autoRecoverTornTail: options.autoRecoverTornTail,
+              limits: options.limits,
             );
+            if (lockStrategy case final GenerationAwareLockStrategy genLock) {
+              genLock.writeGenerationSync(reloaded.superblock.generation);
+              lockGenNeedsSync = false;
+            }
+            return reloaded;
+          }
+          if (lockStrategy case final GenerationAwareLockStrategy genLock) {
+            if (genLock.readGenerationSync() != recheck.superblock.generation) {
+              genLock.writeGenerationSync(recheck.superblock.generation);
+            }
+            lockGenNeedsSync = false;
           }
           return recheck;
         });
       }
+    }
+
+    if (lockGenNeedsSync &&
+        !options.readOnly &&
+        lockStrategy is GenerationAwareLockStrategy) {
+      loaded = await lockStrategy.withExclusiveLock(() async {
+        if (hasCrossProcessLocks) {
+          await backend.reopen();
+        }
+        final sb = decodeSuperblock(await backend.readAt(0, superblockSize));
+        if (lockStrategy.readGenerationSync() != sb.generation) {
+          lockStrategy.writeGenerationSync(sb.generation);
+        }
+        if (sb.generation != loaded.superblock.generation) {
+          return _loadFullFromBackend(
+            backend: backend,
+            expectedAppId: options.expectedAppId,
+            autoRecoverTornTail: options.autoRecoverTornTail,
+            limits: options.limits,
+          );
+        }
+        return loaded;
+      });
     }
 
     return WalPack._(
@@ -355,6 +424,12 @@ final class WalPack {
               break;
             }
             for (final opMeta in frame.ops) {
+              if (opMeta.rawLength > _options.limits.maxChunkRawBytes) {
+                throw WalPackCorruptException(
+                  'WAL op rawLength (${opMeta.rawLength}) exceeds '
+                  'maxChunkRawBytes (${_options.limits.maxChunkRawBytes})',
+                );
+              }
               final stored = opMeta.storedLength == 0
                   ? Uint8List(0)
                   : await _backend.readAt(
@@ -392,100 +467,119 @@ final class WalPack {
     void Function(CommitBuilder tx) build, {
     int? expectedSeq,
     bool? flush,
-  }) => _mutex.synchronized(() async {
+  }) => _executeCommit(
+    expectedSeq: expectedSeq,
+    flush: flush,
+    buildFrame: (nextSeq, offset) {
+      final tx = CommitBuilder(
+        codecs: _codecs,
+        defaultCodecId: _options.defaultCodecId,
+        minCompressBytes: _options.minCompressBytes,
+        writerPool: _writerPool,
+        existingKeyLookup: _chunks.containsKey,
+        limits: _options.limits,
+      );
+      build(tx);
+      if (tx.isEmpty) {
+        return null;
+      }
+      return buildCommitFrameSegments(
+        seq: nextSeq,
+        fileOffset: offset,
+        ops: tx.pendingOps,
+        puts: tx.pendingPuts.values.toList(growable: false),
+        deletes: tx.pendingDeletes.toList(growable: false),
+        writerPool: _writerPool,
+      );
+    },
+  );
+
+  Future<CommitResult> _executeCommit({
+    required int? expectedSeq,
+    required bool? flush,
+    required EncodedCommitFrame? Function(int nextSeq, int offset) buildFrame,
+  }) => _mutex.synchronized(() {
     _ensureOpen();
     _ensureWritable();
 
-    var shouldRunAutoCompact = false;
-    final result = await _lockStrategy.withExclusiveLock<CommitResult>(
-      () async {
-        final previousSeq = _lastSeq;
-        if (_hasCrossProcessLocks) {
-          final syncOutcome = await _syncLocked();
-          if (expectedSeq != null) {
-            switch (syncOutcome) {
-              case SyncCompacted():
+    return _lockStrategy.withExclusiveLock<CommitResult>(() async {
+      final previousSeq = _lastSeq;
+      if (_hasCrossProcessLocks) {
+        final syncOutcome = await _syncLocked();
+        if (expectedSeq != null) {
+          switch (syncOutcome) {
+            case SyncCompacted():
+              return CommitConflict(
+                expectedSeq: expectedSeq,
+                actualSeq: _lastSeq,
+                missingFrames: const [],
+                wasCompacted: true,
+              );
+            case SyncAppended(:final frames):
+              if (_lastSeq != expectedSeq) {
+                final missing = expectedSeq >= previousSeq
+                    ? frames
+                    : _walFrames.where((f) => f.seq > expectedSeq).toList();
                 return CommitConflict(
                   expectedSeq: expectedSeq,
                   actualSeq: _lastSeq,
-                  missingFrames: const [],
-                  wasCompacted: true,
+                  missingFrames: List<WalFrame>.unmodifiable(missing),
+                  wasCompacted: false,
                 );
-              case SyncAppended(:final frames):
-                if (_lastSeq != expectedSeq) {
-                  final missing = expectedSeq >= previousSeq
-                      ? frames
-                      : _walFrames.where((f) => f.seq > expectedSeq).toList();
-                  return CommitConflict(
-                    expectedSeq: expectedSeq,
-                    actualSeq: _lastSeq,
-                    missingFrames: List<WalFrame>.unmodifiable(missing),
-                    wasCompacted: false,
-                  );
-                }
-              case SyncUpToDate():
-                break;
-            }
+              }
+            case SyncUpToDate():
+              break;
           }
         }
+      }
 
-        if (expectedSeq != null && expectedSeq != _lastSeq) {
-          final missing = expectedSeq >= _superblock.baseSeq
-              ? _walFrames.where((f) => f.seq > expectedSeq).toList()
-              : const <WalFrame>[];
-          return CommitConflict(
-            expectedSeq: expectedSeq,
-            actualSeq: _lastSeq,
-            missingFrames: List<WalFrame>.unmodifiable(missing),
-            wasCompacted: expectedSeq < _superblock.baseSeq,
-          );
-        }
-
-        final tx = CommitBuilder(
-          codecs: _codecs,
-          defaultCodecId: _options.defaultCodecId,
-          minCompressBytes: _options.minCompressBytes,
-          writerPool: _writerPool,
-          existingKeyLookup: _chunks.containsKey,
+      if (expectedSeq != null && expectedSeq != _lastSeq) {
+        final missing = expectedSeq >= _superblock.baseSeq
+            ? _walFrames.where((f) => f.seq > expectedSeq).toList()
+            : const <WalFrame>[];
+        return CommitConflict(
+          expectedSeq: expectedSeq,
+          actualSeq: _lastSeq,
+          missingFrames: List<WalFrame>.unmodifiable(missing),
+          wasCompacted: expectedSeq < _superblock.baseSeq,
         );
-        build(tx);
+      }
 
-        if (tx.isEmpty) {
-          return CommitNoOp(seq: _lastSeq);
-        }
+      final nextSeq = _lastSeq + 1;
+      final encoded = buildFrame(nextSeq, _walEndOffset);
+      if (encoded == null) {
+        return CommitNoOp(seq: _lastSeq);
+      }
 
-        final nextSeq = _lastSeq + 1;
-        final encoded = buildCommitFrameSegments(
-          seq: nextSeq,
-          fileOffset: _walEndOffset,
-          ops: tx.pendingOps,
-          puts: tx.pendingPuts.values.toList(growable: false),
-          deletes: tx.pendingDeletes.toList(growable: false),
-          writerPool: _writerPool,
-        );
-
+      try {
         await _backend.writeSegmentsAt(_walEndOffset, encoded.segments);
         if (flush ?? _options.flushOnCommit) {
           await _backend.flush();
         }
+      } on Object {
+        // Roll back partial tail writes (e.g. ENOSPC) so the same live
+        // process never writes a shorter subsequent frame ahead of torn data.
+        try {
+          await _backend.truncate(_walEndOffset);
+        } on Object {
+          // Best-effort cleanup; disk recovery still heals torn tails.
+        }
+        rethrow;
+      }
 
-        _applyFrameInMemory(encoded.frame);
-        _walEndOffset += encoded.totalBytes;
-        shouldRunAutoCompact = shouldCompact;
+      _applyFrameInMemory(encoded.frame);
+      _walEndOffset += encoded.totalBytes;
 
-        return CommitCommitted(
-          seq: nextSeq,
-          frameBytes: encoded.totalBytes,
-          frame: encoded.frame,
-        );
-      },
-    );
-
-    if (shouldRunAutoCompact && result is CommitCommitted) {
-      await _lockStrategy.withExclusiveLock(_compactLocked);
-    }
-
-    return result;
+      final committed = CommitCommitted(
+        seq: nextSeq,
+        frameBytes: encoded.totalBytes,
+        frame: encoded.frame,
+      );
+      if (shouldCompact) {
+        await _compactLocked();
+      }
+      return committed;
+    });
   });
 
   /// Convenience helper to commit a single chunk put.
@@ -537,7 +631,8 @@ final class WalPack {
     flush: flush,
   );
 
-  /// Convenience helper to append a single WAL operation.
+  /// Convenience helper to append a single WAL operation using the zero-builder
+  /// fast path.
   Future<CommitResult> appendOp({
     required int opType,
     required Uint8List payload,
@@ -545,19 +640,47 @@ final class WalPack {
     int codecId = codecIdNone,
     int? expectedSeq,
     bool? flush,
-  }) => commit(
-    (tx) => tx.appendOp(
-      opType: opType,
-      payload: payload,
-      flags: flags,
-      codecId: codecId,
-    ),
-    expectedSeq: expectedSeq,
-    flush: flush,
-  );
+  }) {
+    RangeError.checkValueInInterval(opType, 0, 65535, 'opType');
+    RangeError.checkValueInInterval(flags, 0, 255, 'flags');
+    if (payload.length > _options.limits.maxChunkRawBytes) {
+      throw ArgumentError.value(
+        payload.length,
+        'payload',
+        'Op payload (${payload.length}) exceeds maxChunkRawBytes '
+            '(${_options.limits.maxChunkRawBytes})',
+      );
+    }
+    return _executeCommit(
+      expectedSeq: expectedSeq,
+      flush: flush,
+      buildFrame: (nextSeq, offset) {
+        var actualCodec = codecIdNone;
+        var storedBytes = payload;
+        if (codecId != codecIdNone &&
+            payload.length >= _options.minCompressBytes) {
+          final encoded = _codecs.require(codecId).encode(payload);
+          if (encoded.length < payload.length) {
+            actualCodec = codecId;
+            storedBytes = encoded;
+          }
+        }
+        return buildSingleOpFrameBytes(
+          seq: nextSeq,
+          fileOffset: offset,
+          opType: opType,
+          flags: flags,
+          codecId: actualCodec,
+          rawLength: payload.length,
+          storedBytes: storedBytes,
+          writerPool: _writerPool,
+        );
+      },
+    );
+  }
 
   /// Convenience helper to append a single WAL operation encoded via
-  /// `pro_binary`.
+  /// `pro_binary` using the zero-builder fast path.
   Future<CommitResult> appendOpWith({
     required int opType,
     required void Function(BinaryWriter writer) encode,
@@ -566,17 +689,24 @@ final class WalPack {
     int initialBufferSize = 256,
     int? expectedSeq,
     bool? flush,
-  }) => commit(
-    (tx) => tx.appendOpWith(
+  }) {
+    final writer = _writerPool.acquireInstance(initialBufferSize);
+    final Uint8List raw;
+    try {
+      encode(writer);
+      raw = writer.takeBytes(copy: true);
+    } finally {
+      _writerPool.releaseInstance(writer);
+    }
+    return appendOp(
       opType: opType,
-      encode: encode,
+      payload: raw,
       flags: flags,
       codecId: codecId,
-      initialBufferSize: initialBufferSize,
-    ),
-    expectedSeq: expectedSeq,
-    flush: flush,
-  );
+      expectedSeq: expectedSeq,
+      flush: flush,
+    );
+  }
 
   /// Synchronizes this open handle with external commits or compactions written
   /// by other processes or handles.
@@ -585,10 +715,16 @@ final class WalPack {
   /// tail seek without reloading the Base Snapshot ([SyncAppended]).
   /// When an external process replaced the file via `compact()`, reloads the
   /// new Base Snapshot cleanly ([SyncCompacted]).
-  Future<SyncResult> sync() => _mutex.synchronized(() {
-    _ensureOpen();
-    return _lockStrategy.withSharedLock(_syncLocked);
-  });
+  ///
+  /// Set [forceReopen] to `true` to bypass lock-generation checks and always
+  /// reopen and re-inspect the file header on disk.
+  Future<SyncResult> sync({bool forceReopen = false}) =>
+      _mutex.synchronized(() {
+        _ensureOpen();
+        return _lockStrategy.withSharedLock(
+          () => _syncLocked(forceReopen: forceReopen),
+        );
+      });
 
   /// Rebuilds the container using Copy-on-Write (`atomicReplace`), reclaiming
   /// space from overwritten/deleted chunks and compacted WAL frames while
@@ -604,7 +740,7 @@ final class WalPack {
     _ensureWritable();
     return _lockStrategy.withExclusiveLock(() async {
       if (_hasCrossProcessLocks) {
-        await _syncLocked();
+        await _syncLocked(forceReopen: true);
       }
       await _compactLocked(
         rewrite: rewrite,
@@ -620,7 +756,7 @@ final class WalPack {
     _ensureOpen();
     return _lockStrategy.withSharedLock(() async {
       if (_hasCrossProcessLocks) {
-        await _syncLocked();
+        await _syncLocked(forceReopen: true);
       }
       final errors = <String>[];
       var verifiedChunks = 0;
@@ -666,13 +802,28 @@ final class WalPack {
           'length ($fileLength)',
         );
       } else {
-        if (sb.tocLength > 0) {
+        if (sb.tocLength > _options.limits.maxTocBytes) {
+          errors.add(
+            'Base TOC length (${sb.tocLength}) exceeds maxTocBytes '
+            '(${_options.limits.maxTocBytes})',
+          );
+        } else if (sb.entryCount > _options.limits.maxEntryCount) {
+          errors.add(
+            'Base TOC entryCount (${sb.entryCount}) exceeds maxEntryCount '
+            '(${_options.limits.maxEntryCount})',
+          );
+        } else if (sb.tocLength > 0) {
           try {
             final tocBytes = await _backend.readAt(sb.tocOffset, sb.tocLength);
             if (crc32c(tocBytes) != sb.tocCrc32) {
               errors.add('Base TOC CRC32-C mismatch');
             } else {
-              decodeToc(tocBytes, sb.entryCount);
+              decodeToc(
+                tocBytes,
+                sb.entryCount,
+                limits: _options.limits,
+                expectedTocOffset: sb.tocOffset,
+              );
             }
           } on Object catch (error) {
             errors.add('Base TOC verification failed: $error');
@@ -685,6 +836,7 @@ final class WalPack {
           fileLength: fileLength,
           expectedStartSeq: sb.baseSeq + 1,
           verifyAllPayloads: true,
+          limits: _options.limits,
         );
         verifiedWalFrames = scan.frames.length;
         if (scan.hadTornTail) {
@@ -769,6 +921,12 @@ final class WalPack {
     ChunkMeta meta, {
     bool forceVerifyChecksum = false,
   }) async {
+    if (meta.rawLength > _options.limits.maxChunkRawBytes) {
+      throw WalPackCorruptException(
+        'Chunk "${meta.key}" rawLength (${meta.rawLength}) exceeds '
+        'maxChunkRawBytes (${_options.limits.maxChunkRawBytes})',
+      );
+    }
     final stored = meta.storedLength == 0
         ? Uint8List(0)
         : await _backend.readAt(meta.offset, meta.storedLength);
@@ -787,37 +945,76 @@ final class WalPack {
     return _codecs.require(meta.codecId).decode(stored, meta.rawLength);
   }
 
-  Future<SyncResult> _syncLocked() async {
-    if (_hasCrossProcessLocks) {
+  Future<SyncResult> _syncLocked({bool forceReopen = false}) async {
+    var needSuperblockCheck = forceReopen;
+
+    if (!forceReopen && _hasCrossProcessLocks) {
+      if (_lockStrategy case final GenerationAwareLockStrategy genLock) {
+        final lockGen = genLock.readGenerationSync();
+        if (lockGen != _superblock.generation) {
+          needSuperblockCheck = true;
+          await _backend.reopen();
+        }
+      } else {
+        needSuperblockCheck = true;
+        await _backend.reopen();
+      }
+    } else if (forceReopen && _hasCrossProcessLocks) {
       await _backend.reopen();
     }
 
-    final fileLength = await _backend.length();
+    var fileLength = await _backend.length();
     if (fileLength < superblockSize) {
       throw WalPackCorruptException(
         'Container shorter than superblock during sync ($fileLength bytes)',
       );
     }
 
-    final sbBytes = await _backend.readAt(0, superblockSize);
-    final diskSb = decodeSuperblock(sbBytes);
-
-    if (diskSb.generation != _superblock.generation) {
-      final reloaded = await _loadFullFromBackend(
-        backend: _backend,
-        expectedAppId: _options.expectedAppId,
-        autoRecoverTornTail: _options.autoRecoverTornTail,
-      );
-      _superblock = reloaded.superblock;
-      _chunks = reloaded.chunks;
-      _walFrames = reloaded.walFrames;
-      _walEndOffset = reloaded.scan.validEndOffset;
-      _lastSeq = reloaded.lastSeq;
-      _recoveredTornBytes += reloaded.scan.tornBytes;
-      return SyncCompacted(generation: _superblock.generation, seq: _lastSeq);
+    if (fileLength < _walEndOffset && !needSuperblockCheck) {
+      // File unexpectedly shrank without a generation change seen in lock file:
+      // reopen and inspect the disk superblock before assuming corruption.
+      needSuperblockCheck = true;
+      if (_hasCrossProcessLocks) {
+        await _backend.reopen();
+        fileLength = await _backend.length();
+        if (fileLength < superblockSize) {
+          throw WalPackCorruptException(
+            'Container shorter than superblock during sync ($fileLength bytes)',
+          );
+        }
+      }
     }
 
-    if (fileLength <= _walEndOffset) {
+    if (needSuperblockCheck) {
+      final sbBytes = await _backend.readAt(0, superblockSize);
+      final diskSb = decodeSuperblock(sbBytes);
+      if (diskSb.generation != _superblock.generation) {
+        final reloaded = await _loadFullFromBackend(
+          backend: _backend,
+          expectedAppId: _options.expectedAppId,
+          autoRecoverTornTail: _options.autoRecoverTornTail,
+          limits: _options.limits,
+        );
+        _superblock = reloaded.superblock;
+        _chunks = reloaded.chunks;
+        _walFrames = reloaded.walFrames;
+        _walEndOffset = reloaded.scan.validEndOffset;
+        _lastSeq = reloaded.lastSeq;
+        _recoveredTornBytes += reloaded.scan.tornBytes;
+        return SyncCompacted(
+          generation: _superblock.generation,
+          seq: _lastSeq,
+        );
+      }
+    }
+
+    if (fileLength < _walEndOffset) {
+      throw WalPackCorruptException(
+        'Container shrank unexpectedly from $_walEndOffset to $fileLength '
+        'bytes',
+      );
+    }
+    if (fileLength == _walEndOffset) {
       return SyncUpToDate(seq: _lastSeq);
     }
 
@@ -827,6 +1024,7 @@ final class WalPack {
       startOffset: _walEndOffset,
       fileLength: fileLength,
       expectedStartSeq: _lastSeq + 1,
+      limits: _options.limits,
     );
 
     if (scan.hadTornTail && !_options.autoRecoverTornTail) {
@@ -873,6 +1071,9 @@ final class WalPack {
     _walFrames = output.walFrames;
     _walEndOffset = output.walEndOffset;
     _lastSeq = _walFrames.isEmpty ? _superblock.baseSeq : _walFrames.last.seq;
+    if (_lockStrategy case final GenerationAwareLockStrategy genLock) {
+      genLock.writeGenerationSync(_superblock.generation);
+    }
   }
 
   void _applyFrameInMemory(WalFrame frame) {
@@ -900,6 +1101,7 @@ _loadFullFromBackend({
   required StorageBackend backend,
   required String? expectedAppId,
   required bool autoRecoverTornTail,
+  required WalPackLimits limits,
 }) async {
   final fileLength = await backend.length();
   if (fileLength < superblockSize) {
@@ -920,6 +1122,18 @@ _loadFullFromBackend({
       '($fileLength)',
     );
   }
+  if (sb.tocLength > limits.maxTocBytes) {
+    throw WalPackCorruptException(
+      'Base TOC length (${sb.tocLength}) exceeds maxTocBytes '
+      '(${limits.maxTocBytes})',
+    );
+  }
+  if (sb.entryCount > limits.maxEntryCount) {
+    throw WalPackCorruptException(
+      'Base TOC entryCount (${sb.entryCount}) exceeds maxEntryCount '
+      '(${limits.maxEntryCount})',
+    );
+  }
 
   final chunks = <String, ChunkMeta>{};
   if (sb.entryCount > 0) {
@@ -932,7 +1146,12 @@ _loadFullFromBackend({
         'computed=0x${computedTocCrc.toRadixString(16)}',
       );
     }
-    for (final meta in decodeToc(tocBytes, sb.entryCount)) {
+    for (final meta in decodeToc(
+      tocBytes,
+      sb.entryCount,
+      limits: limits,
+      expectedTocOffset: sb.tocOffset,
+    )) {
       chunks[meta.key] = meta;
     }
   } else if (sb.tocLength != 0) {
@@ -946,6 +1165,7 @@ _loadFullFromBackend({
     startOffset: sb.walStartOffset,
     fileLength: fileLength,
     expectedStartSeq: sb.baseSeq + 1,
+    limits: limits,
   );
 
   if (scan.hadTornTail && !autoRecoverTornTail) {
@@ -992,6 +1212,7 @@ WalPackOptions _withResolvedLock(
   codecs: options.codecs,
   lockStrategy: lockStrategy,
   compactionPolicy: options.compactionPolicy,
+  limits: options.limits,
   writerPool: options.writerPool,
 );
 
@@ -1013,5 +1234,6 @@ WalPackOptions _resolveOptions(
   codecs: codecs,
   lockStrategy: lockStrategy,
   compactionPolicy: options.compactionPolicy,
+  limits: options.limits,
   writerPool: writerPool,
 );

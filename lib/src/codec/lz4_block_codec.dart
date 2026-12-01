@@ -8,7 +8,7 @@ const bool _isJs = identical(0, 0.0);
 const _minMatch = 4;
 const _lastLiterals = 5;
 const _mfLimit = 12;
-const _hashLog = 14;
+const _hashLog = 12;
 const int _hashSize = 1 << _hashLog;
 const int _hashShift = 32 - _hashLog;
 const _incompressibleSkipShift = 6;
@@ -22,12 +22,16 @@ const _maxBaseOffset = 0x3FFFFFFF;
 /// payloads interoperable with any standard LZ4 block implementation while
 /// guaranteeing 100% pure-Dart portability across Native VM, WASM, and Web.
 ///
-/// The compressor keeps a reusable 16K-entry hash table with monotonic base
-/// offsets so repeated calls do not pay hash-table zeroing costs.
+/// Performance features:
+/// - L1-cache-resident 16 KiB hash table (`Int32List(4096)`) with monotonic
+///   base offsets to eliminate per-call hash-table zeroing.
+/// - 32-bit word hashing and 64-bit native match comparison / copy loops
+///   (with safe 32-bit fallbacks on JS).
+/// - Fast-loop LZ4 block decoder with safe bounds-checked tail handling.
 final class Lz4BlockCodec implements ChunkCodec {
   /// Creates a stateful [Lz4BlockCodec] instance.
   ///
-  /// Each instance maintains a small reusable 64 KiB hash table for zero-clear
+  /// Each instance maintains a 16 KiB reusable hash table for zero-clear
   /// compression; callers can share an instance within an isolate.
   Lz4BlockCodec() : _hashTable = Int32List(_hashSize);
 
@@ -61,6 +65,7 @@ final class Lz4BlockCodec implements ChunkCodec {
       _baseOffset = 1;
     }
 
+    final srcBd = ByteData.sublistView(input);
     final base = _baseOffset;
     final table = _hashTable;
     final limit = len - _mfLimit;
@@ -70,9 +75,9 @@ final class Lz4BlockCodec implements ChunkCodec {
     var ip = 0;
     var op = 0;
 
-    table[_hash4(input, 0)] = base;
+    table[_hashU32(srcBd.getUint32(0, .little))] = base;
     ip = 1;
-    var forwardH = _hash4(input, ip);
+    var forwardH = _hashU32(srcBd.getUint32(ip, .little));
 
     while (true) {
       var matchIdx = 0;
@@ -91,17 +96,15 @@ final class Lz4BlockCodec implements ChunkCodec {
           exhausted = true;
           break;
         }
-        nextH = _hash4(input, nextIp);
+        nextH = _hashU32(srcBd.getUint32(nextIp, .little));
 
         final stored = table[h];
         table[h] = base + ip;
         matchIdx = stored - base;
         if (matchIdx >= 0 &&
             ip - matchIdx <= _maxDistance &&
-            input[matchIdx] == input[ip] &&
-            input[matchIdx + 1] == input[ip + 1] &&
-            input[matchIdx + 2] == input[ip + 2] &&
-            input[matchIdx + 3] == input[ip + 3]) {
+            srcBd.getUint32(matchIdx, .little) ==
+                srcBd.getUint32(ip, .little)) {
           break;
         }
       }
@@ -148,10 +151,25 @@ final class Lz4BlockCodec implements ChunkCodec {
         out[op++] = distance & 0xFF;
         out[op++] = (distance >> 8) & 0xFF;
 
-        // Extend match forward.
+        // Extend match forward (8-byte steps on native, 4-byte steps on JS).
         ip += _minMatch;
         matchIdx += _minMatch;
         final matchStart = ip;
+        if (_isJs) {
+          while (ip + 4 <= matchLimit &&
+              srcBd.getUint32(ip, .little) ==
+                  srcBd.getUint32(matchIdx, .little)) {
+            ip += 4;
+            matchIdx += 4;
+          }
+        } else {
+          while (ip + 8 <= matchLimit &&
+              srcBd.getUint64(ip, .little) ==
+                  srcBd.getUint64(matchIdx, .little)) {
+            ip += 8;
+            matchIdx += 8;
+          }
+        }
         while (ip < matchLimit && input[ip] == input[matchIdx]) {
           ip++;
           matchIdx++;
@@ -185,25 +203,22 @@ final class Lz4BlockCodec implements ChunkCodec {
           return _trimOutput(out, finalOp);
         }
 
-        table[_hash4(input, ip - 2)] = base + ip - 2;
+        table[_hashU32(srcBd.getUint32(ip - 2, .little))] = base + ip - 2;
 
         // Check immediate next match at current anchor.
-        final hNow = _hash4(input, ip);
+        final hNow = _hashU32(srcBd.getUint32(ip, .little));
         final storedNow = table[hNow];
         table[hNow] = base + ip;
         final cand = storedNow - base;
         if (cand >= 0 &&
             ip - cand <= _maxDistance &&
-            input[cand] == input[ip] &&
-            input[cand + 1] == input[ip + 1] &&
-            input[cand + 2] == input[ip + 2] &&
-            input[cand + 3] == input[ip + 3]) {
+            srcBd.getUint32(cand, .little) == srcBd.getUint32(ip, .little)) {
           matchIdx = cand;
           continue;
         }
 
         ip++;
-        forwardH = _hash4(input, ip);
+        forwardH = _hashU32(srcBd.getUint32(ip, .little));
         break;
       }
     }
@@ -243,10 +258,88 @@ final class Lz4BlockCodec implements ChunkCodec {
     }
 
     final out = Uint8List(expectedRawLength);
+    final hasFastViews = !_isJs && srcLen >= 32 && expectedRawLength >= 48;
+    final srcBd = hasFastViews ? ByteData.sublistView(input) : null;
+    final dstBd = hasFastViews ? ByteData.sublistView(out) : null;
+    final fastSrcLimit = srcLen - 18;
+    final fastDstLimit = expectedRawLength - 40;
+
     var ip = 0;
     var op = 0;
 
+    // Outer loop allows re-entering the 64-bit fast-loop after occasional
+    // extended literal/match sequences in large blocks.
     while (true) {
+      if (srcBd != null && dstBd != null) {
+        while (ip <= fastSrcLimit && op <= fastDstLimit) {
+          final token = input[ip++];
+          final litLen = token >> 4;
+          final matchLow = token & 0x0F;
+
+          if (litLen < 15 && matchLow < 15) {
+            dstBd.setUint64(op, srcBd.getUint64(ip, .little), .little);
+            if (litLen > 8) {
+              dstBd.setUint64(
+                op + 8,
+                srcBd.getUint64(ip + 8, .little),
+                .little,
+              );
+            }
+            ip += litLen;
+            op += litLen;
+
+            final offset = srcBd.getUint16(ip, .little);
+            ip += 2;
+            if (offset == 0 || offset > op) {
+              throw WalPackCodecException('Invalid LZ4 match offset: $offset');
+            }
+
+            final matchLen = matchLow + _minMatch;
+            if (offset >= 8) {
+              var matchPos = op - offset;
+              var dstPos = op;
+              dstBd.setUint64(
+                dstPos,
+                dstBd.getUint64(matchPos, .little),
+                .little,
+              );
+              if (matchLen > 8) {
+                dstPos += 8;
+                matchPos += 8;
+                dstBd.setUint64(
+                  dstPos,
+                  dstBd.getUint64(matchPos, .little),
+                  .little,
+                );
+                if (matchLen > 16) {
+                  dstPos += 8;
+                  matchPos += 8;
+                  dstBd.setUint64(
+                    dstPos,
+                    dstBd.getUint64(matchPos, .little),
+                    .little,
+                  );
+                }
+              }
+              op += matchLen;
+            } else if (offset == 1) {
+              out.fillRange(op, op + matchLen, out[op - 1]);
+              op += matchLen;
+            } else {
+              var matchPos = op - offset;
+              for (var k = 0; k < matchLen; k++) {
+                out[op++] = out[matchPos++];
+              }
+            }
+            continue;
+          }
+
+          // Rewind token for one bounds-checked generic sequence below.
+          ip--;
+          break;
+        }
+      }
+
       if (ip >= srcLen) {
         throw const WalPackCodecException('Truncated LZ4 block: missing token');
       }
@@ -340,12 +433,13 @@ final class Lz4BlockCodec implements ChunkCodec {
         );
       }
 
-      if (offset >= matchLen && matchLen > 8) {
-        // Non-overlapping match: native memmove/memcpy fast path.
+      if (offset == 1) {
+        out.fillRange(op, op + matchLen, out[op - 1]);
+        op += matchLen;
+      } else if (offset >= matchLen && matchLen > 8) {
         out.setRange(op, op + matchLen, out, op - offset);
         op += matchLen;
       } else {
-        // Overlapping RLE or tiny match copy.
         var matchPos = op - offset;
         for (var k = 0; k < matchLen; k++) {
           out[op++] = out[matchPos++];
@@ -355,12 +449,7 @@ final class Lz4BlockCodec implements ChunkCodec {
   }
 
   @pragma('vm:prefer-inline')
-  static int _hash4(Uint8List input, int ip) {
-    final seq =
-        input[ip] |
-        (input[ip + 1] << 8) |
-        (input[ip + 2] << 16) |
-        (input[ip + 3] << 24);
+  static int _hashU32(int seq) {
     final product = _isJs
         ? ((((seq & 0xFFFF) * _hashPrime) +
                   ((((seq >>> 16) * _hashPrime) & 0xFFFF) << 16)) &

@@ -119,3 +119,22 @@ Each atomic transaction appends one `CommitFrame`:
 - **CRC32-C:** Castagnoli polynomial (`0x82F63B78`, initial `0xFFFFFFFF`, final XOR `0xFFFFFFFF`).
 - **Torn Tail Healing:** During WAL scan, if EOF is reached mid-frame or `headerCrc32`, `commitMagic`, `payloadCrc32`, metadata bounds, or `seq == prevSeq + 1` fails on the trailing frame, scanning stops at the end of the last verified frame (`validEndOffset`) and writable opens truncate back to `validEndOffset` cleanly.
 - **Compaction Safety:** `compact()` never overwrites live bytes in place; it writes the new generation into a temp file, calls `flush()`, and atomically replaces the target via OS `rename()`.
+
+---
+
+## 7. Defensive Limits (`WalPackLimits`)
+
+Decoders and writers validate untrusted or malformed inputs against configurable `WalPackLimits` (defaults shown below for `WalPackLimits.standard()`):
+
+| Limit Field | Default | Enforced Where |
+| --- | --- | --- |
+| `maxTocBytes` | `64 MiB` (`67,108,864`) | Superblock open, `sync()`, `verifyIntegrity()` |
+| `maxEntryCount` | `1,000,000` | Superblock open, `decodeToc`, `verifyIntegrity()` |
+| `maxFramePayloadBytes` | `256 MiB` (`268,435,456`) | WAL frame scanning (`scanWalTail`) |
+| `maxChunkRawBytes` | `256 MiB` (`268,435,456`) | `CommitBuilder`, `CompactBuilder`, `appendOp`, TOC/WAL decode, reads |
+| `maxKeyLength` | `4,096` UTF-16 units | `readBoundedVarString`, `CommitBuilder`, `CompactBuilder` |
+| `maxIndexHeaderBytes` | `16 MiB` (`16,777,216`) | WAL frame metadata `indexLen` bounds check |
+
+Additional structural checks during `decodeToc`:
+- Duplicate chunk keys inside a single Base TOC are rejected with `WalPackCorruptException`.
+- Every `ChunkMeta` byte range `[offset, offset + storedLength)` must fit inside `[64, tocOffset]` (`[superblockSize, expectedTocOffset]`).

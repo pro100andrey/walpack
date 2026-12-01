@@ -4,6 +4,7 @@ import 'package:meta/meta.dart';
 
 import '../backend/storage_backend.dart';
 import '../format/constants.dart';
+import '../format/limits.dart';
 import '../format/wal_frame.dart';
 import '../integrity/crc32c.dart';
 
@@ -46,6 +47,7 @@ Future<WalScanResult> scanWalTail({
   required int fileLength,
   required int expectedStartSeq,
   bool verifyAllPayloads = false,
+  WalPackLimits limits = const WalPackLimits.standard(),
 }) async {
   final frames = <WalFrame>[];
   var cursor = startOffset;
@@ -74,6 +76,14 @@ Future<WalScanResult> scanWalTail({
     }
 
     final payloadLen = header.payloadLen;
+    if (payloadLen > limits.maxFramePayloadBytes) {
+      return WalScanResult(
+        frames: frames,
+        validEndOffset: cursor,
+        hadTornTail: true,
+        tornBytes: remaining,
+      );
+    }
     final frameLen = frameHeaderSize + payloadLen + frameTrailerSize;
     if (cursor + frameLen > fileLength) {
       return WalScanResult(
@@ -118,7 +128,7 @@ Future<WalScanResult> scanWalTail({
       }
 
       final indexLen = readUint32Le(bodyAndTrailer);
-      if (4 + indexLen > payloadLen) {
+      if (indexLen > limits.maxIndexHeaderBytes || 4 + indexLen > payloadLen) {
         return WalScanResult(
           frames: frames,
           validEndOffset: cursor,
@@ -130,11 +140,12 @@ Future<WalScanResult> scanWalTail({
         metaBytes: Uint8List.sublistView(bodyAndTrailer, 4, 4 + indexLen),
         payloadStartInFile: payloadStart,
         payloadLen: payloadLen,
+        limits: limits,
       );
     } else {
       final indexLenBytes = await backend.readAt(payloadStart, 4);
       final indexLen = readUint32Le(indexLenBytes);
-      if (4 + indexLen > payloadLen) {
+      if (indexLen > limits.maxIndexHeaderBytes || 4 + indexLen > payloadLen) {
         return WalScanResult(
           frames: frames,
           validEndOffset: cursor,
@@ -162,6 +173,7 @@ Future<WalScanResult> scanWalTail({
         metaBytes: metaBytes,
         payloadStartInFile: payloadStart,
         payloadLen: payloadLen,
+        limits: limits,
       );
       if (meta == null) {
         return WalScanResult(

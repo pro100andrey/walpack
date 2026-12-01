@@ -45,6 +45,20 @@ abstract interface class StorageBackend {
   Future<void> close();
 }
 
+/// Optional high-throughput copy capability implemented by backends (such as
+/// `IoStorageBackend` and `MemoryStorageBackend`) that can copy raw ranges into
+/// another [StorageBackend] using a single reusable buffer.
+abstract interface class FastCopyStorageBackend implements StorageBackend {
+  /// Streams [length] bytes starting at [sourceOffset] to [dest] at
+  /// [destOffset].
+  Future<void> copyRangeTo({
+    required int sourceOffset,
+    required int length,
+    required StorageBackend dest,
+    required int destOffset,
+  });
+}
+
 /// Inter-process / inter-handle concurrency locking abstraction.
 ///
 /// Note that [withSharedLock] and [withExclusiveLock] may be called
@@ -60,6 +74,19 @@ abstract interface class LockStrategy {
 
   /// Releases any lock descriptors or handles maintained by this strategy.
   Future<void> close();
+}
+
+/// Optional [LockStrategy] capability that persists the container compaction
+/// generation inside the lock descriptor itself so peers avoid reopening the
+/// data file on every commit or `sync()` check.
+abstract interface class GenerationAwareLockStrategy implements LockStrategy {
+  /// Reads the stored compaction generation (`0` if uninitialized), callable
+  /// while holding [withSharedLock] or [withExclusiveLock].
+  int readGenerationSync();
+
+  /// Stores [generation] inside the lock descriptor, callable while holding
+  /// [withExclusiveLock].
+  void writeGenerationSync(int generation);
 }
 
 /// No-op [LockStrategy] for single-process, in-memory, or read-only containers.

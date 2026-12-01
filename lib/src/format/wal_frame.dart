@@ -7,6 +7,7 @@ import '../errors.dart';
 import '../integrity/content_hash.dart';
 import '../integrity/crc32c.dart';
 import 'constants.dart';
+import 'limits.dart';
 import 'safe_uint64.dart';
 import 'toc.dart';
 
@@ -33,6 +34,11 @@ final class WalOp {
 
   /// Uncompressed operation payload bytes.
   final Uint8List payload;
+
+  @override
+  String toString() =>
+      'WalOp(seq: $seq, opType: $opType, flags: $flags, '
+      'bytes: ${payload.length})';
 }
 
 /// Metadata index entry for an operation stored inside a WAL [WalFrame].
@@ -97,6 +103,11 @@ final class WalFrame {
 
   /// Chunk keys deleted by this frame (empty if none).
   final List<String> deletedKeys;
+
+  @override
+  String toString() =>
+      'WalFrame(seq: $seq, frameLength: $frameLength, ops: ${ops.length}, '
+      'puts: ${putChunks.length}, deletes: ${deletedKeys.length})';
 }
 
 /// Encoded operation payload queued for writing inside a commit frame.
@@ -418,6 +429,121 @@ EncodedCommitFrame buildCommitFrameSegments({
   }
 }
 
+/// Fast-path encoder for a transaction containing a single WAL operation and no
+/// chunk puts or deletes.
+///
+/// Emits the exact same `WLPK` v1 wire bytes as [buildCommitFrameSegments], but
+/// uses a single pooled `BinaryWriter` without allocating builder maps/sets or
+/// temporary index lists.
+EncodedCommitFrame buildSingleOpFrameBytes({
+  required int seq,
+  required int fileOffset,
+  required int opType,
+  required int flags,
+  required int codecId,
+  required int rawLength,
+  required Uint8List storedBytes,
+  required BinaryWriterPool writerPool,
+}) {
+  const indexLen = 19;
+  const dataRelOffset = 4 + indexLen;
+  final storedLen = storedBytes.length;
+  final payloadLen = dataRelOffset + storedLen;
+  final totalFrameBytes = frameHeaderSize + payloadLen + frameTrailerSize;
+  final useCopy = storedLen <= 4096;
+  final writer = writerPool.acquireInstance(
+    useCopy ? totalFrameBytes : frameHeaderSize + dataRelOffset + 16,
+  );
+
+  try {
+    writer
+      ..writeUint8(walHeaderMagic0)
+      ..writeUint8(walHeaderMagic1)
+      ..writeUint8(walHeaderMagic2)
+      ..writeUint8(walHeaderMagic3)
+      ..writeUint8(frameTypeTxBatch)
+      ..writeUint8(frameFlagHasOps)
+      ..writeUint16(1, .little);
+    writeSafeUint64(writer, seq);
+    writer.writeUint32(payloadLen, .little);
+
+    final headerCrc = crc32c(writer.toBytes(), 0, 20);
+    writer
+      ..writeUint32(headerCrc, .little)
+      ..writeUint32(indexLen, .little)
+      ..writeUint8(1)
+      ..writeUint16(opType, .little)
+      ..writeUint8(codecId)
+      ..writeUint8(flags)
+      ..writeUint32(storedLen, .little)
+      ..writeUint32(rawLength, .little)
+      ..writeUint32(dataRelOffset, .little)
+      ..writeUint8(0)
+      ..writeUint8(0);
+
+    final List<Uint8List> segments;
+    if (useCopy) {
+      if (storedLen > 0) {
+        writer.writeBytes(storedBytes);
+      }
+      final payloadCrc = crc32c(
+        writer.toBytes(),
+        frameHeaderSize,
+        frameHeaderSize + payloadLen,
+      );
+      writer
+        ..writeUint32(payloadCrc, .little)
+        ..writeUint8(walTrailerMagic0)
+        ..writeUint8(walTrailerMagic1)
+        ..writeUint8(walTrailerMagic2)
+        ..writeUint8(walTrailerMagic3);
+      segments = <Uint8List>[writer.takeBytes(copy: true)];
+    } else {
+      final metaView = Uint8List.sublistView(
+        writer.toBytes(),
+        frameHeaderSize,
+        frameHeaderSize + dataRelOffset,
+      );
+      var crcAcc = crc32cUpdate(crc32cInitial, metaView);
+      crcAcc = crc32cUpdate(crcAcc, storedBytes);
+      final payloadCrc = crc32cFinalize(crcAcc);
+
+      writer
+        ..writeView(storedBytes)
+        ..writeUint32(payloadCrc, .little)
+        ..writeUint8(walTrailerMagic0)
+        ..writeUint8(walTrailerMagic1)
+        ..writeUint8(walTrailerMagic2)
+        ..writeUint8(walTrailerMagic3);
+      segments = writer.takeChunks();
+    }
+
+    final opMeta = WalOpMeta(
+      opType: opType,
+      codecId: codecId,
+      flags: flags,
+      storedLength: storedLen,
+      rawLength: rawLength,
+      fileOffset: fileOffset + frameHeaderSize + dataRelOffset,
+    );
+
+    return EncodedCommitFrame(
+      segments: segments,
+      totalBytes: totalFrameBytes,
+      frame: WalFrame(
+        seq: seq,
+        fileOffset: fileOffset,
+        frameLength: totalFrameBytes,
+        ops: List<WalOpMeta>.unmodifiable([opMeta]),
+        putChunks: const [],
+        deletedKeys: const [],
+      ),
+    );
+  } finally {
+    writerPool.releaseInstance(writer);
+  }
+}
+
 /// Validates and decodes a 24-byte WAL frame header.
 ///
 /// Returns `null` if the header magic, CRC32-C, or structural fields fail
@@ -478,12 +604,13 @@ int? tryReadTrailerPayloadCrc(Uint8List trailerBytes) {
 /// Decodes the Metadata Section ([metaBytes], length `indexLen`) of a frame
 /// whose payload starts at [payloadStartInFile] with total length [payloadLen].
 ///
-/// Returns `null` if any metadata record is malformed or its relative offsets
-/// point outside `[4 + metaBytes.length .. payloadLen]`.
+/// Returns `null` if any metadata record violates [limits], is malformed, or
+/// its relative offsets point outside `[4 + metaBytes.length .. payloadLen]`.
 DecodedFrameMetadata? tryDecodeFrameMetadata({
   required Uint8List metaBytes,
   required int payloadStartInFile,
   required int payloadLen,
+  WalPackLimits limits = const WalPackLimits.standard(),
 }) {
   final dataStartRel = 4 + metaBytes.length;
   if (dataStartRel > payloadLen) {
@@ -493,6 +620,9 @@ DecodedFrameMetadata? tryDecodeFrameMetadata({
   final r = BinaryReader(metaBytes);
   try {
     final opCount = r.readVarUint();
+    if (opCount < 0 || opCount > r.availableBytes) {
+      return null;
+    }
     final ops = <WalOpMeta>[];
     for (var i = 0; i < opCount; i++) {
       final opType = r.readUint16(.little);
@@ -501,7 +631,9 @@ DecodedFrameMetadata? tryDecodeFrameMetadata({
       final storedLen = r.readUint32(.little);
       final rawLen = r.readUint32(.little);
       final relOffset = r.readUint32(.little);
-      if (relOffset < dataStartRel || relOffset + storedLen > payloadLen) {
+      if (rawLen > limits.maxChunkRawBytes ||
+          relOffset < dataStartRel ||
+          relOffset + storedLen > payloadLen) {
         return null;
       }
       ops.add(
@@ -517,9 +649,12 @@ DecodedFrameMetadata? tryDecodeFrameMetadata({
     }
 
     final putCount = r.readVarUint();
+    if (putCount < 0 || putCount > r.availableBytes) {
+      return null;
+    }
     final puts = <ChunkMeta>[];
     for (var i = 0; i < putCount; i++) {
-      final key = r.readVarString();
+      final key = readBoundedVarString(r, limits.maxKeyLength);
       final kind = r.readUint8();
       final codecId = r.readUint8();
       final flags = r.readUint16(.little);
@@ -529,7 +664,9 @@ DecodedFrameMetadata? tryDecodeFrameMetadata({
       final hashLo = r.readUint32(.little);
       final hashHi = r.readUint32(.little);
       final relOffset = r.readUint32(.little);
-      if (relOffset < dataStartRel || relOffset + storedLen > payloadLen) {
+      if (rawLen > limits.maxChunkRawBytes ||
+          relOffset < dataStartRel ||
+          relOffset + storedLen > payloadLen) {
         return null;
       }
       puts.add(
@@ -549,9 +686,12 @@ DecodedFrameMetadata? tryDecodeFrameMetadata({
     }
 
     final deleteCount = r.readVarUint();
+    if (deleteCount < 0 || deleteCount > r.availableBytes) {
+      return null;
+    }
     final deletes = <String>[];
     for (var i = 0; i < deleteCount; i++) {
-      deletes.add(r.readVarString());
+      deletes.add(readBoundedVarString(r, limits.maxKeyLength));
     }
 
     if (r.availableBytes != 0) {

@@ -126,25 +126,43 @@ void main() {
         await pack.putChunk('stable2', _utf8('v2'));
         expect(pack.lastSeq, 2);
 
-        // Inject partial write of 17 bytes mid-commit
+        // 1. In-process write fault: commit() rolls back partial 17B write.
         faulty.failAfterBytesInNextWrite = 17;
         await expectLater(
           () => pack.putChunk('partial', _utf8('never-finished')),
           throwsA(isA<InjectedFaultException>()),
         );
+        // Same live handle remains healthy for subsequent commits.
+        await pack.putChunk('after_enospc', _utf8('ok'));
+        expect(pack.lastSeq, 3);
+        expect(pack.containsChunk('partial'), isFalse);
         await pack.close();
 
-        // Reopen underlying storage: torn 17-byte tail is healed cleanly
+        // Reopen: rollback kept storage completely clean (0 torn bytes).
         final healed = await WalPack.open(
           backend: MemoryStorageBackend.fromBytes(inner.toBytes()),
         );
-        expect(healed.lastSeq, 2);
-        expect(healed.stats.recoveredTornBytes, 17);
+        expect(healed.lastSeq, 3);
+        expect(healed.stats.recoveredTornBytes, 0);
         expect(healed.containsChunk('partial'), isFalse);
         expect(await healed.readChunk('stable'), equals(_utf8('v1')));
+        expect(await healed.readChunk('after_enospc'), equals(_utf8('ok')));
         expect((await healed.verifyIntegrity()).isValid, isTrue);
 
-        // Inject compaction failure before atomic swap
+        // 2. Simulated SIGKILL: partial bytes appended without truncate.
+        final sigkillBytes = Uint8List.fromList([
+          ...inner.toBytes(),
+          ...List.filled(17, 0x55),
+        ]);
+        final afterSigkill = await WalPack.open(
+          backend: MemoryStorageBackend.fromBytes(sigkillBytes),
+        );
+        expect(afterSigkill.stats.recoveredTornBytes, 17);
+        expect(afterSigkill.lastSeq, 3);
+        expect((await afterSigkill.verifyIntegrity()).isValid, isTrue);
+        await afterSigkill.close();
+
+        // 3. Inject compaction failure before atomic swap
         final healedBytes = (healed.backend as MemoryStorageBackend).toBytes();
         await healed.close();
 

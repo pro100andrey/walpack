@@ -32,6 +32,7 @@ export 'src/engine/walpack.dart';
 export 'src/errors.dart';
 export 'src/format/constants.dart'
     show chunkKindBlob, chunkKindData, walPackFormatVersion;
+export 'src/format/limits.dart';
 export 'src/format/toc.dart' show ChunkMeta;
 export 'src/format/wal_frame.dart' show WalFrame, WalOp, WalOpMeta;
 export 'src/integrity/content_hash.dart';

@@ -116,6 +116,23 @@ Future<void> _benchMemoryAndDisk() async {
     );
     await walMem.close();
 
+    final diskNoLockPath = '${tempDir.path}/wal_nolock.wpk';
+    final walDiskNoLock = await WalPack.openFile(
+      diskNoLockPath,
+      options: const WalPackOptions(
+        flushOnCommit: false,
+        lockStrategy: NoLockStrategy(),
+      ),
+    );
+    final appendDiskSingleOwnerUs = await _measureAsyncUs(50, 1000, (_) async {
+      await walDiskNoLock.appendOp(opType: 1, payload: op64);
+    });
+    stdout.writeln(
+      'WAL 64B op append (Disk, flush=false, NoLock single-owner): '
+      '${appendDiskSingleOwnerUs.toStringAsFixed(2)} us/op',
+    );
+    await walDiskNoLock.close();
+
     final diskWalPath = '${tempDir.path}/wal_append.wpk';
     final walDiskBuffered = await WalPack.openFile(
       diskWalPath,

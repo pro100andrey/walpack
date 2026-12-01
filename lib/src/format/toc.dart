@@ -5,6 +5,8 @@ import 'package:pro_binary/pro_binary.dart';
 
 import '../errors.dart';
 import '../integrity/content_hash.dart';
+import 'constants.dart';
+import 'limits.dart';
 import 'safe_uint64.dart';
 
 /// Immutable index metadata describing a live chunk stored in either the Base
@@ -70,6 +72,11 @@ final class ChunkMeta {
     contentHash: contentHash,
     isInWal: false,
   );
+
+  @override
+  String toString() =>
+      'ChunkMeta(key: "$key", raw: $rawLength, stored: $storedLength, '
+      'codec: $codecId, offset: $offset, inWal: $isInWal)';
 }
 
 /// Encodes [entries] into the binary Base TOC section using `pro_binary`.
@@ -106,8 +113,24 @@ Uint8List encodeToc(List<ChunkMeta> entries, {BinaryWriter? writer}) {
 
 /// Decodes [entryCount] [ChunkMeta] records from a verified Base TOC buffer.
 ///
-/// Throws [WalPackCorruptException] on truncated or malformed records.
-List<ChunkMeta> decodeToc(Uint8List bytes, int entryCount) {
+/// Validates duplicate keys, [limits], and (when [expectedTocOffset] is
+/// provided) verifies every chunk byte range stays strictly within
+/// `[superblockSize, expectedTocOffset]`.
+///
+/// Throws [WalPackCorruptException] on truncated, oversized, duplicate, or
+/// out-of-bounds records.
+List<ChunkMeta> decodeToc(
+  Uint8List bytes,
+  int entryCount, {
+  WalPackLimits limits = const WalPackLimits.standard(),
+  int? expectedTocOffset,
+}) {
+  if (entryCount > limits.maxEntryCount) {
+    throw WalPackCorruptException(
+      'Base TOC entryCount ($entryCount) exceeds maxEntryCount '
+      '(${limits.maxEntryCount})',
+    );
+  }
   if (entryCount == 0) {
     if (bytes.isNotEmpty) {
       throw const WalPackCorruptException(
@@ -119,9 +142,13 @@ List<ChunkMeta> decodeToc(Uint8List bytes, int entryCount) {
 
   final r = BinaryReader(bytes);
   final entries = <ChunkMeta>[];
+  final seenKeys = <String>{};
   try {
     for (var i = 0; i < entryCount; i++) {
-      final key = r.readVarString();
+      final key = readBoundedVarString(r, limits.maxKeyLength);
+      if (!seenKeys.add(key)) {
+        throw WalPackCorruptException('Duplicate key "$key" in Base TOC');
+      }
       final kind = r.readUint8();
       final codecId = r.readUint8();
       final flags = r.readUint16(.little);
@@ -131,6 +158,22 @@ List<ChunkMeta> decodeToc(Uint8List bytes, int entryCount) {
       final payloadCrc32 = r.readUint32(.little);
       final hashLo = r.readUint32(.little);
       final hashHi = r.readUint32(.little);
+
+      if (rawLength > limits.maxChunkRawBytes) {
+        throw WalPackCorruptException(
+          'TOC chunk "$key" rawLength ($rawLength) exceeds maxChunkRawBytes '
+          '(${limits.maxChunkRawBytes})',
+        );
+      }
+      if (expectedTocOffset != null &&
+          (offset < superblockSize ||
+              storedLength > expectedTocOffset ||
+              offset + storedLength > expectedTocOffset)) {
+        throw WalPackCorruptException(
+          'TOC chunk "$key" range [$offset, ${offset + storedLength}) '
+          'escapes snapshot bounds [$superblockSize, $expectedTocOffset)',
+        );
+      }
 
       entries.add(
         ChunkMeta(

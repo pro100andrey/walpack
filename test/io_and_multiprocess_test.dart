@@ -181,5 +181,65 @@ void main() {
         await recovered.close();
       },
     );
+
+    test(
+      'concurrent open and auto-compaction preserve lock generation and '
+      'commits',
+      () async {
+        final filePath = '${tempDir.path}/auto_compact_race.wpk';
+        const autoPolicy = CompactionPolicy.auto(
+          minWalBytes: 1,
+          maxWalRatio: 0.01,
+          maxWalFrames: 2,
+        );
+
+        final handleA = await WalPack.openFile(
+          filePath,
+          options: const WalPackOptions(
+            appId: 'RACE',
+            compactionPolicy: autoPolicy,
+          ),
+        );
+        await handleA.putChunk('seed', _utf8('v0'));
+
+        final handleB = await WalPack.openFile(
+          filePath,
+          options: const WalPackOptions(
+            expectedAppId: 'RACE',
+            compactionPolicy: autoPolicy,
+          ),
+        );
+
+        // Interleave auto-compacting writes with concurrent fresh opens.
+        for (var i = 0; i < 6; i++) {
+          final openerFuture = WalPack.openFile(
+            filePath,
+            options: const WalPackOptions(expectedAppId: 'RACE'),
+          );
+          await handleA.putChunk('k/a/$i', _utf8('a-$i'));
+          await handleB.putChunk('k/b/$i', _utf8('b-$i'));
+          final opener = await openerFuture;
+          await opener.sync();
+          expect(opener.generation, greaterThanOrEqualTo(1));
+          await opener.close();
+        }
+
+        await handleA.sync();
+        await handleB.sync();
+        expect(handleA.generation, greaterThanOrEqualTo(3));
+        expect(handleB.generation, equals(handleA.generation));
+        expect(handleA.lastSeq, 13);
+        expect(handleB.lastSeq, 13);
+
+        for (var i = 0; i < 6; i++) {
+          expect(await handleA.readChunk('k/a/$i'), equals(_utf8('a-$i')));
+          expect(await handleB.readChunk('k/b/$i'), equals(_utf8('b-$i')));
+        }
+        expect((await handleA.verifyIntegrity()).isValid, isTrue);
+
+        await handleA.close();
+        await handleB.close();
+      },
+    );
   });
 }
