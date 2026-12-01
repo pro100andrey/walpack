@@ -45,6 +45,9 @@ final class WalPack {
        _options = options,
        _codecs = codecs,
        _writerPool = writerPool,
+       _readCache = options.readCacheBytes > 0
+           ? _ChunkReadCache(options.readCacheBytes)
+           : null,
        _superblock = superblock,
        _chunks = chunks,
        _walFrames = walFrames,
@@ -98,6 +101,8 @@ final class WalPack {
     required StorageBackend backend,
     WalPackOptions options = const WalPackOptions(),
   }) async {
+    RangeError.checkNotNegative(options.readCacheBytes, 'readCacheBytes');
+
     final codecs = options.codecs ?? CodecRegistry.standard();
     final lockStrategy = options.lockStrategy ?? const NoLockStrategy();
     final hasCrossProcessLocks = lockStrategy is! NoLockStrategy;
@@ -116,67 +121,97 @@ final class WalPack {
       encodeAppId(options.expectedAppId);
     }
 
-    var fileLength = await backend.length();
-    if (fileLength == 0) {
-      if (options.readOnly || !options.createIfMissing) {
-        if (hasCrossProcessLocks) {
-          fileLength = await lockStrategy.withSharedLock(() async {
-            await backend.reopen();
-            return backend.length();
-          });
+    var lockGenNeedsSync = false;
+    final _LoadedContainer initialLoaded;
+
+    if (hasCrossProcessLocks) {
+      final sharedLoaded = await lockStrategy.withSharedLock(() async {
+        await backend.reopen();
+        final len = await backend.length();
+        if (len == 0) {
+          return null;
         }
-        if (fileLength == 0) {
+        final res = await _loadFullFromBackend(
+          backend: backend,
+          expectedAppId: options.expectedAppId,
+          autoRecoverTornTail: options.autoRecoverTornTail,
+          limits: options.limits,
+        );
+        if (!options.readOnly &&
+            lockStrategy is GenerationAwareLockStrategy &&
+            lockStrategy.readGenerationSync() != res.superblock.generation) {
+          lockGenNeedsSync = true;
+        }
+        return res;
+      });
+
+      if (sharedLoaded != null) {
+        initialLoaded = sharedLoaded;
+      } else {
+        if (options.readOnly || !options.createIfMissing) {
           throw WalPackCorruptException(
             options.readOnly
                 ? 'Cannot initialize empty container in read-only mode'
                 : 'Container is empty and createIfMissing is false',
           );
         }
-      }
-      if (fileLength == 0) {
-        await lockStrategy.withExclusiveLock(() async {
-          if (hasCrossProcessLocks) {
-            await backend.reopen();
+        initialLoaded = await lockStrategy.withExclusiveLock(() async {
+          await backend.reopen();
+          if (await backend.length() == 0) {
+            await _initializeEmptyContainer(
+              backend: backend,
+              appId: options.appId,
+              writerPool: writerPool,
+              lockStrategy: lockStrategy,
+            );
           }
-          fileLength = await backend.length();
-          if (fileLength == 0) {
-            final initialSb = Superblock.initial(appId: options.appId);
-            final writer = writerPool.acquireInstance(superblockSize);
-            final Uint8List sbBytes;
-            try {
-              sbBytes = encodeSuperblock(initialSb, writer: writer);
-            } finally {
-              writerPool.releaseInstance(writer);
+          final res = await _loadFullFromBackend(
+            backend: backend,
+            expectedAppId: options.expectedAppId,
+            autoRecoverTornTail: options.autoRecoverTornTail,
+            limits: options.limits,
+          );
+          if (lockStrategy case final GenerationAwareLockStrategy genLock) {
+            if (genLock.readGenerationSync() != res.superblock.generation) {
+              genLock.writeGenerationSync(res.superblock.generation);
             }
-            await backend.writeSegmentsAt(0, [sbBytes]);
-            await backend.flush();
-            if (lockStrategy case final GenerationAwareLockStrategy genLock) {
-              genLock.writeGenerationSync(initialSb.generation);
-            }
-            fileLength = superblockSize;
+            lockGenNeedsSync = false;
+          }
+          return res;
+        });
+      }
+    } else {
+      final fileLength = await backend.length();
+      if (fileLength == 0) {
+        if (options.readOnly || !options.createIfMissing) {
+          throw WalPackCorruptException(
+            options.readOnly
+                ? 'Cannot initialize empty container in read-only mode'
+                : 'Container is empty and createIfMissing is false',
+          );
+        }
+        await lockStrategy.withExclusiveLock(() async {
+          if (await backend.length() == 0) {
+            await _initializeEmptyContainer(
+              backend: backend,
+              appId: options.appId,
+              writerPool: writerPool,
+              lockStrategy: lockStrategy,
+            );
           }
         });
       }
+      initialLoaded = await lockStrategy.withSharedLock(
+        () => _loadFullFromBackend(
+          backend: backend,
+          expectedAppId: options.expectedAppId,
+          autoRecoverTornTail: options.autoRecoverTornTail,
+          limits: options.limits,
+        ),
+      );
     }
 
-    var lockGenNeedsSync = false;
-    var loaded = await lockStrategy.withSharedLock(() async {
-      if (hasCrossProcessLocks) {
-        await backend.reopen();
-      }
-      final res = await _loadFullFromBackend(
-        backend: backend,
-        expectedAppId: options.expectedAppId,
-        autoRecoverTornTail: options.autoRecoverTornTail,
-        limits: options.limits,
-      );
-      if (!options.readOnly &&
-          lockStrategy is GenerationAwareLockStrategy &&
-          lockStrategy.readGenerationSync() != res.superblock.generation) {
-        lockGenNeedsSync = true;
-      }
-      return res;
-    });
+    var loaded = initialLoaded;
 
     var recoveredTorn = 0;
     if (loaded.scan.hadTornTail) {
@@ -264,6 +299,7 @@ final class WalPack {
   final WalPackOptions _options;
   final CodecRegistry _codecs;
   final BinaryWriterPool _writerPool;
+  final _ChunkReadCache? _readCache;
   final _mutex = AsyncMutex();
 
   Superblock _superblock;
@@ -272,6 +308,7 @@ final class WalPack {
   int _walEndOffset;
   int _lastSeq;
   int _recoveredTornBytes;
+  var _hasUnflushedWrites = false;
   var _closed = false;
 
   /// Underlying [StorageBackend] backing this container.
@@ -334,16 +371,72 @@ final class WalPack {
 
   /// Reads and decompresses chunk [key], returning `null` if absent.
   ///
-  /// Only the chunk's byte range is read from storage (`verifyChecksumOnRead`
-  /// controls CRC32-C verification on stored bytes).
+  /// When `options.readCacheBytes > 0`, cache hits return an unmodifiable view
+  /// without acquiring file locks or touching storage. Otherwise only the
+  /// chunk range is read (`verifyChecksumOnRead` controls CRC32-C checks).
   Future<Uint8List?> readChunk(String key) => _mutex.synchronized(() {
     _ensureOpen();
     final meta = _chunks[key];
     if (meta == null) {
       return Future<Uint8List?>.value();
     }
-    return _lockStrategy.withSharedLock(() => _readAndDecodeChunk(meta));
+    final cache = _readCache;
+    if (cache != null) {
+      final cached = cache.get(key);
+      if (cached != null) {
+        return Future<Uint8List?>.value(cached);
+      }
+    }
+    return _lockStrategy.withSharedLock(() async {
+      final raw = await _readAndDecodeChunk(meta);
+      return cache != null ? cache.put(key, raw) : raw;
+    });
   });
+
+  /// Batch-reads and decodes multiple chunks identified by [keys] under a
+  /// single shared lock acquisition, sorting disk reads by file offset for
+  /// sequential I/O.
+  ///
+  /// Missing keys are omitted from the returned map. Duplicate keys are
+  /// deduplicated automatically.
+  Future<Map<String, Uint8List>> readChunks(Iterable<String> keys) =>
+      _mutex.synchronized(() async {
+        _ensureOpen();
+        final result = <String, Uint8List>{};
+        final misses = <ChunkMeta>[];
+        final seen = <String>{};
+        final cache = _readCache;
+
+        for (final key in keys) {
+          if (!seen.add(key)) {
+            continue;
+          }
+          final meta = _chunks[key];
+          if (meta == null) {
+            continue;
+          }
+          if (cache != null) {
+            final cached = cache.get(key);
+            if (cached != null) {
+              result[key] = cached;
+              continue;
+            }
+          }
+          misses.add(meta);
+        }
+
+        if (misses.isNotEmpty) {
+          misses.sort((a, b) => a.offset.compareTo(b.offset));
+          await _lockStrategy.withSharedLock(() async {
+            for (final meta in misses) {
+              final raw = await _readAndDecodeChunk(meta);
+              result[meta.key] = cache != null ? cache.put(meta.key, raw) : raw;
+            }
+          });
+        }
+
+        return result;
+      });
 
   /// Reads chunk [key] and decodes it via [decode] using a `pro_binary`
   /// [BinaryReader], returning `null` if [key] does not exist.
@@ -356,10 +449,17 @@ final class WalPack {
     if (meta == null) {
       return Future<T?>.value();
     }
+    final cache = _readCache;
+    if (cache != null) {
+      final cached = cache.get(key);
+      if (cached != null) {
+        return Future<T?>.value(decode(BinaryReader(cached)));
+      }
+    }
     return _lockStrategy.withSharedLock(() async {
       final raw = await _readAndDecodeChunk(meta);
-      final reader = BinaryReader(raw);
-      return decode(reader);
+      final bytes = cache != null ? cache.put(key, raw) : raw;
+      return decode(BinaryReader(bytes));
     });
   });
 
@@ -555,6 +655,9 @@ final class WalPack {
         await _backend.writeSegmentsAt(_walEndOffset, encoded.segments);
         if (flush ?? _options.flushOnCommit) {
           await _backend.flush();
+          _hasUnflushedWrites = false;
+        } else {
+          _hasUnflushedWrites = true;
         }
       } on Object {
         // Roll back partial tail writes (e.g. ENOSPC) so the same live
@@ -883,16 +986,18 @@ final class WalPack {
     });
   });
 
-  /// Flushes pending writes (when writable) and closes the underlying backend
-  /// and lock strategy.
+  /// Flushes pending writes (if any) and closes the underlying backend and lock
+  /// strategy.
   Future<void> close() => _mutex.synchronized(() async {
     if (_closed) {
       return;
     }
     _closed = true;
+    _readCache?.clear();
     try {
-      if (!_options.readOnly) {
+      if (!_options.readOnly && _hasUnflushedWrites) {
         await _backend.flush();
+        _hasUnflushedWrites = false;
       }
     } finally {
       try {
@@ -1001,6 +1106,7 @@ final class WalPack {
         _walEndOffset = reloaded.scan.validEndOffset;
         _lastSeq = reloaded.lastSeq;
         _recoveredTornBytes += reloaded.scan.tornBytes;
+        _readCache?.clear();
         return SyncCompacted(
           generation: _superblock.generation,
           seq: _lastSeq,
@@ -1071,6 +1177,8 @@ final class WalPack {
     _walFrames = output.walFrames;
     _walEndOffset = output.walEndOffset;
     _lastSeq = _walFrames.isEmpty ? _superblock.baseSeq : _walFrames.last.seq;
+    _hasUnflushedWrites = false;
+    _readCache?.clear();
     if (_lockStrategy case final GenerationAwareLockStrategy genLock) {
       genLock.writeGenerationSync(_superblock.generation);
     }
@@ -1078,26 +1186,97 @@ final class WalPack {
 
   void _applyFrameInMemory(WalFrame frame) {
     _walFrames.add(frame);
+    final cache = _readCache;
     for (final key in frame.deletedKeys) {
       _chunks.remove(key);
+      cache?.remove(key);
     }
     for (final put in frame.putChunks) {
       _chunks[put.key] = put;
+      cache?.remove(put.key);
     }
     _lastSeq = frame.seq;
   }
 }
 
-Future<
-  ({
-    Superblock superblock,
-    Map<String, ChunkMeta> chunks,
-    List<WalFrame> walFrames,
-    WalScanResult scan,
-    int lastSeq,
-  })
->
-_loadFullFromBackend({
+typedef _LoadedContainer = ({
+  Superblock superblock,
+  Map<String, ChunkMeta> chunks,
+  List<WalFrame> walFrames,
+  WalScanResult scan,
+  int lastSeq,
+});
+
+final class _ChunkReadCache {
+  _ChunkReadCache(this.maxBytes);
+
+  final int maxBytes;
+  final Map<String, Uint8List> _entries = {};
+  var _currentBytes = 0;
+
+  Uint8List? get(String key) {
+    final hit = _entries.remove(key);
+    if (hit == null) {
+      return null;
+    }
+    _entries[key] = hit;
+    return hit;
+  }
+
+  Uint8List put(String key, Uint8List raw) {
+    final view = raw.asUnmodifiableView();
+    final prev = _entries.remove(key);
+    if (prev != null) {
+      _currentBytes -= prev.length;
+    }
+    if (view.length > maxBytes) {
+      return view;
+    }
+    _entries[key] = view;
+    _currentBytes += view.length;
+    while (_currentBytes > maxBytes && _entries.isNotEmpty) {
+      final oldestKey = _entries.keys.first;
+      final removed = _entries.remove(oldestKey)!;
+      _currentBytes -= removed.length;
+    }
+    return view;
+  }
+
+  void remove(String key) {
+    final removed = _entries.remove(key);
+    if (removed != null) {
+      _currentBytes -= removed.length;
+    }
+  }
+
+  void clear() {
+    _entries.clear();
+    _currentBytes = 0;
+  }
+}
+
+Future<void> _initializeEmptyContainer({
+  required StorageBackend backend,
+  required String? appId,
+  required BinaryWriterPool writerPool,
+  required LockStrategy lockStrategy,
+}) async {
+  final initialSb = Superblock.initial(appId: appId);
+  final writer = writerPool.acquireInstance(superblockSize);
+  final Uint8List sbBytes;
+  try {
+    sbBytes = encodeSuperblock(initialSb, writer: writer);
+  } finally {
+    writerPool.releaseInstance(writer);
+  }
+  await backend.writeSegmentsAt(0, [sbBytes]);
+  await backend.flush();
+  if (lockStrategy case final GenerationAwareLockStrategy genLock) {
+    genLock.writeGenerationSync(initialSb.generation);
+  }
+}
+
+Future<_LoadedContainer> _loadFullFromBackend({
   required StorageBackend backend,
   required String? expectedAppId,
   required bool autoRecoverTornTail,
@@ -1213,6 +1392,7 @@ WalPackOptions _withResolvedLock(
   lockStrategy: lockStrategy,
   compactionPolicy: options.compactionPolicy,
   limits: options.limits,
+  readCacheBytes: options.readCacheBytes,
   writerPool: options.writerPool,
 );
 
@@ -1235,5 +1415,6 @@ WalPackOptions _resolveOptions(
   lockStrategy: lockStrategy,
   compactionPolicy: options.compactionPolicy,
   limits: options.limits,
+  readCacheBytes: options.readCacheBytes,
   writerPool: writerPool,
 );

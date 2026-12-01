@@ -36,6 +36,14 @@ Future<void> main() async {
     xxh32(Uint8List.fromList(utf8.encode('0123456789abcdef'))) == 0xC2C45B69,
     'xxh32 16B',
   );
+  final combineA = Uint8List.fromList(utf8.encode('hello-'));
+  final combineB = Uint8List.fromList(utf8.encode('walpack-js-combine'));
+  final combineAll = Uint8List.fromList([...combineA, ...combineB]);
+  _expect(
+    crc32cCombine(crc32c(combineA), crc32c(combineB), combineB.length) ==
+        crc32c(combineAll),
+    'crc32cCombine JS parity',
+  );
 
   // 2. LZ4 roundtrip (empty, RLE, structured 64 KiB, random) in JS
   final lz4 = Lz4BlockCodec();
@@ -69,6 +77,7 @@ Future<void> main() async {
     options: WalPackOptions(
       appId: 'JSOK',
       codecs: CodecRegistry.core(),
+      readCacheBytes: 256 * 1024,
     ),
   );
 
@@ -115,6 +124,12 @@ Future<void> main() async {
 
   final restoredPage = await pack.readChunk('page/repeated');
   _expectBytesEqual(restoredPage!, structured, 'compressed page');
+  final batch = await pack.readChunks([
+    'node/root',
+    'page/repeated',
+    'missing',
+  ]);
+  _expect(batch.length == 2, 'readChunks batch count');
 
   final ops = await pack.readOps();
   _expect(ops.length == 1 && ops.single.opType == 2, 'retained op');

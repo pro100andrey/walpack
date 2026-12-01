@@ -10,14 +10,14 @@ import '../integrity/xxh32.dart';
 
 const _smallSegmentThreshold = 4096;
 const _stagingBufferLimit = 16384;
-const int _hybridSyncThreshold = 64 * 1024;
+const int _hybridSyncThreshold = 256 * 1024;
 const int _fastCopyBufferSize = 512 * 1024;
 
 /// I/O execution strategy for [IoStorageBackend].
 enum IoMode {
-  /// Executes small reads and writes (`<= 64 KiB`) synchronously on the calling
-  /// isolate to avoid Dart VM thread-pool hops while keeping large I/O and
-  /// `flush()` asynchronous.
+  /// Executes small and medium reads and writes (`<= 256 KiB`) synchronously
+  /// on the calling isolate to avoid Dart VM thread-pool hops while keeping
+  /// large I/O and `flush()` asynchronous.
   hybrid,
 
   /// Executes all file I/O synchronously.
@@ -49,7 +49,7 @@ LockStrategy defaultNativeLockStrategy(
 /// Features:
 /// - Tracks the current file cursor (`_knownPos`) to skip redundant
 ///   `setPosition` syscalls during sequential WAL appends and compaction.
-/// - Runs small operations (`<= 64 KiB`) synchronously in [IoMode.hybrid] to
+/// - Runs operations `<= 256 KiB` synchronously in [IoMode.hybrid] to
 ///   avoid Dart VM IO thread-pool roundtrips while delegating large transfers
 ///   and `flush()` cleanly.
 /// - Coalesces small adjacent write segments (`<= 4 KiB`) into a single syscall
@@ -81,7 +81,7 @@ final class IoStorageBackend implements FastCopyStorageBackend {
     required bool readOnly,
     IoMode ioMode = .hybrid,
     bool? keepHandleOpen,
-  }) async {
+  }) {
     final file = File(path);
     final exists = file.existsSync();
     if (!exists && (!createIfMissing || readOnly)) {
@@ -92,15 +92,14 @@ final class IoStorageBackend implements FastCopyStorageBackend {
     }
 
     final keepOpen = keepHandleOpen ?? !Platform.isWindows;
-    final raf = keepOpen
-        ? await file.open(mode: readOnly ? FileMode.read : FileMode.append)
-        : null;
-    return IoStorageBackend._(
-      path,
-      raf,
-      readOnly: readOnly,
-      ioMode: ioMode,
-      keepHandleOpen: keepOpen,
+    return Future<IoStorageBackend>.value(
+      IoStorageBackend._(
+        path,
+        null,
+        readOnly: readOnly,
+        ioMode: ioMode,
+        keepHandleOpen: keepOpen,
+      ),
     );
   }
 
@@ -585,11 +584,13 @@ final class IoStorageBackend implements FastCopyStorageBackend {
     }
     final oldRaf = _raf;
     _knownPos = -1;
-    _raf = keepHandleOpen
-        ? await File(
-            path,
-          ).open(mode: readOnly ? FileMode.read : FileMode.append)
-        : null;
+    final mode = readOnly ? FileMode.read : FileMode.append;
+    if (ioMode != .async) {
+      _raf = keepHandleOpen ? File(path).openSync(mode: mode) : null;
+      oldRaf?.closeSync();
+      return;
+    }
+    _raf = keepHandleOpen ? await File(path).open(mode: mode) : null;
     if (oldRaf != null) {
       await oldRaf.close();
     }
@@ -605,7 +606,11 @@ final class IoStorageBackend implements FastCopyStorageBackend {
     final raf = _raf;
     _raf = null;
     if (raf != null) {
-      await raf.close();
+      if (ioMode != .async) {
+        raf.closeSync();
+      } else {
+        await raf.close();
+      }
     }
   }
 }
@@ -634,18 +639,16 @@ final class _SharedLockSlot {
     return opened;
   }
 
-  Future<bool> releaseRef() => mutex.synchronized(() async {
+  Future<bool> releaseRef() => mutex.synchronized(() {
     refCount--;
     if (refCount <= 0) {
       refCount = 0;
       final existing = raf;
       raf = null;
-      if (existing != null) {
-        await existing.close();
-      }
-      return true;
+      existing?.closeSync();
+      return Future<bool>.value(true);
     }
-    return false;
+    return Future<bool>.value(false);
   });
 }
 
@@ -699,7 +702,7 @@ abstract base class _FileLockStrategyBase
       );
     }
     final raf = _slot.raf;
-    if (raf == null || raf.lengthSync() < 8) {
+    if (raf == null) {
       return 0;
     }
     raf.setPositionSync(0);

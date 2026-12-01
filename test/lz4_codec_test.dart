@@ -80,6 +80,22 @@ void main() {
       expect(restored, equals(raw));
     });
 
+    test(
+      'overlapping periodic matches across offsets 2..165 decode cleanly',
+      () {
+        for (final period in [2, 3, 5, 7, 15, 16, 165]) {
+          for (final size in [64, 513, 65536]) {
+            final raw = Uint8List.fromList(
+              List<int>.generate(size, (i) => ((i % period) * 19 + 3) & 0xFF),
+            );
+            final compressed = codec.encode(raw);
+            final restored = codec.decode(compressed, raw.length);
+            expect(restored, equals(raw), reason: 'period=$period size=$size');
+          }
+        }
+      },
+    );
+
     test('hash table base reset across repeated calls remains consistent', () {
       final chunk = Uint8List.fromList(
         List<int>.generate(4096, (i) => (i >> 2) & 0xFF),

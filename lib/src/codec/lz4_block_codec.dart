@@ -439,6 +439,35 @@ final class Lz4BlockCodec implements ChunkCodec {
       } else if (offset >= matchLen && matchLen > 8) {
         out.setRange(op, op + matchLen, out, op - offset);
         op += matchLen;
+      } else if (matchLen >= 32 && offset >= 2) {
+        final startOp = op;
+        var copied = offset;
+        if (offset >= 16) {
+          out.setRange(startOp, startOp + offset, out, startOp - offset);
+        } else {
+          final src = startOp - offset;
+          for (var k = 0; k < offset; k++) {
+            out[startOp + k] = out[src + k];
+          }
+          while (copied < 16) {
+            for (var k = 0; k < copied; k++) {
+              out[startOp + copied + k] = out[startOp + k];
+            }
+            copied <<= 1;
+          }
+        }
+        while (copied < matchLen) {
+          final remaining = matchLen - copied;
+          final chunk = copied < remaining ? copied : remaining;
+          out.setRange(
+            startOp + copied,
+            startOp + copied + chunk,
+            out,
+            startOp,
+          );
+          copied += chunk;
+        }
+        op = startOp + matchLen;
       } else {
         var matchPos = op - offset;
         for (var k = 0; k < matchLen; k++) {

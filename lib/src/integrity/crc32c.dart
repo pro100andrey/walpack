@@ -133,3 +133,69 @@ int crc32cUpdate(int crc, Uint8List data, [int start = 0, int? end]) {
 @pragma('vm:prefer-inline')
 @pragma('dart2js:tryInline')
 int crc32cFinalize(int crc) => ((crc ^ 0xFFFFFFFF) & 0xFFFFFFFF) >>> 0;
+
+final List<Uint32List> _combineMatrices = _buildCombineMatrices();
+
+@pragma('vm:prefer-inline')
+int _gf2MatrixTimes(Uint32List mat, int vec) {
+  var sum = 0;
+  var v = vec >>> 0;
+  var idx = 0;
+  while (v != 0) {
+    if ((v & 1) != 0) {
+      sum ^= mat[idx];
+    }
+    v >>>= 1;
+    idx++;
+  }
+  return sum >>> 0;
+}
+
+Uint32List _gf2MatrixSquare(Uint32List mat) {
+  final square = Uint32List(32);
+  for (var n = 0; n < 32; n++) {
+    square[n] = _gf2MatrixTimes(mat, mat[n]);
+  }
+  return square;
+}
+
+List<Uint32List> _buildCombineMatrices() {
+  // Base matrix transforms CRC state by 1 zero bit under reflected CRC32-C.
+  final odd1 = Uint32List(32);
+  odd1[0] = _crc32cPoly;
+  for (var n = 1; n < 32; n++) {
+    odd1[n] = (1 << (n - 1)) >>> 0;
+  }
+  final even2 = _gf2MatrixSquare(odd1); // 2 bits
+  final even4 = _gf2MatrixSquare(even2); // 4 bits
+  final byte1 = _gf2MatrixSquare(even4); // 8 bits = 1 byte
+
+  // Matrices[k] shifts CRC state by 2^k zero bytes (up to 2^39 = 512 GiB).
+  final matrices = List<Uint32List>.filled(40, byte1);
+  for (var k = 1; k < 40; k++) {
+    matrices[k] = _gf2MatrixSquare(matrices[k - 1]);
+  }
+  return matrices;
+}
+
+/// Algebraically combines two finalized CRC32-C digests: given
+/// `crc1 = crc32c(chunk1)` and `crc2 = crc32c(chunk2)`, returns
+/// `crc32c(chunk1 + chunk2)` in O(log(len2)) GF(2) steps without re-scanning.
+int crc32cCombine(int crc1, int crc2, int len2) {
+  if (len2 <= 0) {
+    return crc1 >>> 0;
+  }
+  var c1 = crc1 >>> 0;
+  final c2 = crc2 >>> 0;
+  var rem = len2;
+  final mats = _combineMatrices;
+  var bit = 0;
+  while (rem > 0) {
+    if ((rem & 1) != 0) {
+      c1 = _gf2MatrixTimes(mats[bit], c1);
+    }
+    rem = rem ~/ 2;
+    bit++;
+  }
+  return (c1 ^ c2) >>> 0;
+}

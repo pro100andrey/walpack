@@ -4,15 +4,18 @@
   immutable chunked snapshot storage, append-only CRC32-C Write-Ahead Log
   (WAL), and Copy-on-Write (CoW) compaction (`atomicReplace` + `rename()`).
 - High-throughput pure-Dart primitives built on `pro_binary`:
-  - Slicing-by-8 CRC32-C and 32-bit stripe XXH32 integrity checks.
-  - Pure-Dart LZ4 block codec (L1 hash table + native-word fast-loop decoder)
-    plus native `ZLibChunkCodec` via conditional IO import.
-  - Scatter-gather commit frames (`writeView` + `takeChunks()`) and a
-    zero-builder `appendOp()` / `appendOpWith()` fast path.
-  - `IoStorageBackend` with cursor tracking (`_knownPos`), `IoMode`
-    (`hybrid` / `sync` / `async`), Windows transient-handle support
-    (`keepHandleOpen`), and 512 KiB `FastCopyStorageBackend.copyRangeTo`
-    pass-through compaction.
+  - Slicing-by-8 CRC32-C (including `crc32cCombine` GF(2) composition to
+    eliminate duplicate chunk scans during WAL commits) and 32-bit stripe
+    XXH32 integrity checks.
+  - Pure-Dart LZ4 block codec (L1 hash table + exponential doubling match
+    decoder + 64-bit fast-loop) plus native `ZLibChunkCodec`.
+  - Scatter-gather commit frames (`writeView` + `takeChunks()`), a
+    zero-builder `appendOp()` / `appendOpWith()` fast path, optional
+    `readCacheBytes` LRU cache, and offset-sorted `readChunks()` batch reads.
+  - `IoStorageBackend` with lazy single open, dirty-tracked `close()`, cursor
+    tracking (`_knownPos`), `IoMode` (`hybrid` with `<= 256 KiB` sync path /
+    `sync` / `async`), Windows transient-handle support (`keepHandleOpen`),
+    and 512 KiB `FastCopyStorageBackend.copyRangeTo` pass-through compaction.
 - Production hardening & cross-process coordination:
   - `WalPackLimits` bounded decoding and structural TOC/WAL validation
     (duplicate keys, `[64, tocOffset]` range checks, bounded strings/frames).

@@ -49,6 +49,29 @@ void main() {
       acc = crc32cUpdate(acc, data, 1029, data.length);
       expect(crc32cFinalize(acc), expected);
     });
+
+    test('crc32cCombine matches single-pass across sizes and chains', () {
+      final data = Uint8List.fromList(
+        List<int>.generate(70000, (i) => (i * 53 + 11) & 0xFF),
+      );
+      final splits = [0, 1, 7, 64, 4096, 65536];
+      for (final split in splits) {
+        final a = Uint8List.sublistView(data, 0, split);
+        final b = Uint8List.sublistView(data, split);
+        final combined = crc32cCombine(crc32c(a), crc32c(b), b.length);
+        expect(combined, crc32c(data), reason: 'split=$split');
+      }
+
+      // Multi-segment algebraic chain.
+      final p1 = Uint8List.sublistView(data, 0, 13);
+      final p2 = Uint8List.sublistView(data, 13, 1025);
+      final p3 = Uint8List.sublistView(data, 1025, 17389);
+      final p4 = Uint8List.sublistView(data, 17389);
+      var c = crc32cCombine(crc32c(p1), crc32c(p2), p2.length);
+      c = crc32cCombine(c, crc32c(p3), p3.length);
+      c = crc32cCombine(c, crc32c(p4), p4.length);
+      expect(c, crc32c(data));
+    });
   });
 
   group('XXH32', () {

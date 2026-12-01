@@ -24,11 +24,11 @@
 ## Key Features
 
 - **Single Portable File (`WLPK` v1):** Keeps user projects strictly clean (1 file on disk) by pairing an immutable chunked Base Snapshot + TOC with an Append-Only WAL tail.
-- **Instant Lazy Cold Open (`0.280 ms` on 50 MiB):** Reads only the 64-byte Superblock, Base TOC, and WAL metadata index; multi-megabyte chunks and assets stay unread on disk until `readChunk()` is called.
-- **$O(1)$ Append Saves & Zero-Builder Op Path:** Small edits append one CRC32-C-sealed `CommitFrame` to EOF without rewriting existing snapshot pages. `appendOp()` / `appendOpWith()` serialize directly via a pooled `BinaryWriter` (`2.19 µs/op` in memory, `4.50 µs/op` single-owner disk, `16.21 µs/op` with cross-process locking).
-- **Scatter-Gather Zero-Copy via `pro_binary`:** Uses `BinaryWriter.writeView`, `takeChunks()`, and `BinaryWriterPool` to serialize headers + large payloads without intermediate copies, backed by `IoMode.hybrid` (sync small-I/O fast path `<= 64 KiB`, tracked cursor `_knownPos`).
-- **Crash-Safe & Bounded by Construction (`WalPackLimits`):** Slicing-by-8 CRC32-C seals every Superblock, Base TOC, frame header, frame payload, and chunk. Defensive limits (`WalPackLimits`) guard against oversized TOCs, headers, keys, duplicate keys, and out-of-bounds offsets, while failed commits roll back partial tail writes immediately via `truncate()`.
-- **High-Throughput Copy-on-Write Compaction (`893.3 MiB/s`):** `compact()` streams unchanged compressed chunks via `FastCopyStorageBackend.copyRangeTo` in bounded 512 KiB slices (no decompression/recompression), `fsync`s a temp file, and swaps atomically via OS `rename()`.
+- **Instant Lazy Cold Open (`0.151 ms` on 50 MiB):** Reads only the 64-byte Superblock, Base TOC, and WAL metadata index under a single descriptor open; multi-megabyte chunks stay unread on disk until `readChunk()` / `readChunks()` is called.
+- **$O(1)$ Append Saves & Zero-Builder Op Path:** Small edits append one CRC32-C-sealed `CommitFrame` to EOF without rewriting existing snapshot pages. `appendOp()` / `appendOpWith()` serialize directly via a pooled `BinaryWriter` (`1.93 µs/op` in memory, `4.76 µs/op` single-owner disk, `14.03 µs/op` with cross-process locking).
+- **Scatter-Gather Zero-Copy + Algebraic CRC32-C (`crc32cCombine`):** Uses `BinaryWriter.writeView`, `takeChunks()`, `crc32cCombine` (avoids re-scanning chunk bytes for WAL frame trailers), optional `readCacheBytes` LRU cache, and `IoMode.hybrid` (sync fast path `<= 256 KiB`, tracked cursor `_knownPos`).
+- **Crash-Safe & Bounded by Construction (`WalPackLimits`):** Slicing-by-8 CRC32-C seals every Superblock, Base TOC, frame header, frame payload, and chunk. Defensive limits (`WalPackLimits`) guard against oversized TOCs, headers, keys, duplicate keys, and out-of-bounds offsets, while failed commits roll back partial tail writes via `truncate()` and unmodified handles skip redundant `flush()` on `close()`.
+- **High-Throughput Copy-on-Write Compaction (`880.0 MiB/s`):** `compact()` streams unchanged compressed chunks via `FastCopyStorageBackend.copyRangeTo` in bounded 512 KiB slices (no decompression/recompression), `fsync`s a temp file, and swaps atomically via OS `rename()`.
 - **Multi-Process Safe:** Coordinates across concurrent processes and in-isolate handles using `GenerationAwareLockStrategy` (`TempDirLockStrategy` keeping project folders single-file, or `AdjacentLockStrategy`), $O(1)$ lock-generation `sync()`, and Optimistic Concurrency Control (`expectedSeq` -> `CommitConflict`).
 - **Pure-Dart + Cross-Platform:** Core `package:walpack/walpack.dart` runs cleanly on Native VM, AOT CLI, Flutter Desktop/Mobile (including transient handle support on Windows via `keepHandleOpen: false`), and Web/Dart2JS/WASM (`None` + pure-Dart `Lz4BlockCodec` + `XXH32` + `CRC32-C`, plus native `ZLibChunkCodec` via conditional IO import).
 
@@ -182,26 +182,27 @@ Measured with `dart compile exe` on the included [performance suites](performanc
 
 | Benchmark | Latency | Throughput / Ratio |
 | --- | --- | --- |
-| **CRC32-C (pure Dart, slicing-by-8)** — 64 KiB / 1 MiB | `112.47 µs` / `1.44 ms` | **`555.7 MiB/s`** / **`693.3 MiB/s`** |
-| **XXH32 (pure Dart, 32-bit stripe loops)** — 64 KiB / 1 MiB | `34.71 µs` / `336.62 µs` | **`1,800.6 MiB/s`** / **`2,970.7 MiB/s`** |
-| **LZ4 Block (pure Dart, 64 KiB)** encode / decode | `251.91 µs` / `53.28 µs` | **`248.1 MiB/s`** / **`1,173.0 MiB/s`** (`1.83x`) |
-| **LZ4 Block (pure Dart, 512 KiB)** encode / decode | `2.23 ms` / `668.98 µs` | **`224.2 MiB/s`** / **`747.4 MiB/s`** (`1.91x`) |
-| **ZLib (native IO, 64 KiB)** encode / decode | `1,149.10 µs` / `79.23 µs` | `54.4 MiB/s` / `788.8 MiB/s` (`2.86x`) |
-| **Cold open 50.0 MiB disk pack** (50 blobs + 10 WAL ops) | **`0.280 ms`** | Instant TOC + WAL index |
-| **Lazy disk chunk read** (1 MiB, verified CRC32-C) | `1.23 ms` | **`811.3 MiB/s`** |
-| **In-memory 64 KiB LZ4 read** + CRC32-C verify | **`61.40 µs`** | — |
-| **WAL 64B op append** (in-memory) | **`2.19 µs/op`** | ~456k tx/s |
-| **WAL 64B op append** (disk, `NoLockStrategy` / `TempDirLockStrategy`) | `4.50 µs/op` / `16.21 µs/op` | `35.6 µs/op` with `flush: true` |
-| **Multi-handle `sync()`** (up-to-date / incremental append) | **`8.11 µs`** / **`26.55 µs`** | — |
-| **CoW `compact()`** (25 MiB pass-through stream + `fsync` + `rename`) | **`27.99 ms`** | **`893.3 MiB/s`** |
+| **CRC32-C (pure Dart, slicing-by-8)** — 64 KiB / 1 MiB | `55.95 µs` / `873.61 µs` | **`1,117.1 MiB/s`** / **`1,144.7 MiB/s`** |
+| **XXH32 (pure Dart, 32-bit stripe loops)** — 64 KiB / 1 MiB | `20.16 µs` / `322.71 µs` | **`3,099.5 MiB/s`** / **`3,098.7 MiB/s`** |
+| **LZ4 Block (pure Dart, 64 KiB)** encode / decode | `252.11 µs` / `49.51 µs` | **`247.9 MiB/s`** / **`1,262.5 MiB/s`** (`1.83x`) |
+| **LZ4 Block (pure Dart, 512 KiB)** encode / decode | `2.27 ms` / `678.25 µs` | **`220.5 MiB/s`** / **`737.2 MiB/s`** (`1.91x`) |
+| **ZLib (native IO, 64 KiB)** encode / decode | `1,124.74 µs` / `80.12 µs` | `55.6 MiB/s` / `780.1 MiB/s` (`2.86x`) |
+| **Cold open 50.0 MiB disk pack** (50 blobs + 10 WAL ops) | **`0.151 ms`** | Instant TOC + WAL index |
+| **Lazy disk chunk read** (1 MiB, verified CRC32-C) | `1.19 ms` | **`840.2 MiB/s`** |
+| **In-memory 64 KiB LZ4 read** + CRC32-C verify | **`15.64 µs`** | — |
+| **WAL 64B op append** (in-memory) | **`1.93 µs/op`** | ~518k tx/s |
+| **WAL 64B op append** (disk, `NoLockStrategy` / `TempDirLockStrategy`) | `4.76 µs/op` / `14.03 µs/op` | `29.3 µs/op` with `flush: true` |
+| **Multi-handle `sync()`** (up-to-date / incremental append) | **`7.07 µs`** / **`22.94 µs`** | — |
+| **CoW `compact()`** (25 MiB pass-through stream + `fsync` + `rename`) | **`28.41 ms`** | **`880.0 MiB/s`** |
 
 ## Production Safety & Platform Notes
 
 - **Bounded Decoding (`WalPackLimits`):** Configure `WalPackOptions(limits: ...)` when processing untrusted files. Every TOC length, entry count, key length, duplicate key, chunk range, and WAL index/payload size is validated before large allocations.
 - **ENOSPC / Write-Failure Rollback:** Failed `writeSegmentsAt` / `flush` calls inside a live `commit()` or `appendOp()` truncate back to the previous verified `walEndOffset` automatically so subsequent commits in the same process never write behind torn bytes.
+- **Optional Read Cache (`readCacheBytes`) & Batch Reads (`readChunks`):** Set `readCacheBytes` (default `0`, disabled) for an in-memory LRU cache returning unmodifiable views (invalidated on commits, `sync()`, and `compact()`), or use `readChunks(keys)` to fetch multiple chunks sorted by offset under one lock.
 - **POSIX `fcntl` & Isolates:** Because OS `fcntl` byte-range locks are process-wide (per `(pid, inode)`), use one owner isolate per `RandomAccessFile` or separate OS processes—closing any duplicate `RandomAccessFile` on the same file drops all `fcntl` locks for that process on Linux/macOS.
 - **Windows File Handles (`keepHandleOpen`):** By default `IoStorageBackend` keeps descriptors closed between operations on Windows (`keepHandleOpen: false`) so external `compact()` `rename()` calls do not hit file sharing violations. Always call `sync()` before reading after an external compaction.
-- **I/O Execution Mode (`IoMode`):** `IoStorageBackend` defaults to `IoMode.hybrid` (synchronous fast path for `<= 64 KiB` reads/writes, async for larger transfers and `flush()`), and supports explicit `IoMode.sync` or `IoMode.async`.
+- **I/O Execution Mode (`IoMode`):** `IoStorageBackend` defaults to `IoMode.hybrid` (synchronous fast path for `<= 256 KiB` reads/writes, async for larger transfers and `flush()`), and supports explicit `IoMode.sync` or `IoMode.async`.
 - **Power-Loss Directory `fsync`:** Pure `dart:io` exposes file `flush()`, not POSIX parent-directory `fsync(dirfd)`. File contents are flushed before atomic `rename()`, while directory entry persistence after sudden power cut follows OS filesystem journaling semantics unless a custom backend issues `fsync(dirfd)`.
 
 ## Documentation & Examples

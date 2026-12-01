@@ -74,6 +74,7 @@ final class WalPackOptions {
     this.lockStrategy,
     this.compactionPolicy = const CompactionPolicy.manual(),
     this.limits = const WalPackLimits.standard(),
+    this.readCacheBytes = 0,
     this.writerPool,
   });
 
@@ -122,6 +123,14 @@ final class WalPackOptions {
 
   /// Safety bounds enforced against malformed or oversized container payloads.
   final WalPackLimits limits;
+
+  /// Optional in-memory LRU cache capacity in bytes for decoded chunk payloads
+  /// (`0` disables caching).
+  ///
+  /// When enabled, cached reads return an unmodifiable view without hitting
+  /// disk or locks, and entries are automatically invalidated on writes,
+  /// `sync()`, and `compact()`.
+  final int readCacheBytes;
 
   /// Optional custom [BinaryWriterPool] for encoding metadata and typed chunks.
   final BinaryWriterPool? writerPool;

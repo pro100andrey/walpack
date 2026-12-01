@@ -394,7 +394,13 @@ EncodedCommitFrame buildCommitFrameSegments({
     }
     for (final put in puts) {
       if (put.storedBytes.isNotEmpty) {
-        crcAcc = crc32cUpdate(crcAcc, put.storedBytes);
+        crcAcc =
+            crc32cCombine(
+              crc32cFinalize(crcAcc),
+              put.payloadCrc32,
+              put.storedBytes.length,
+            ) ^
+            0xFFFFFFFF;
         frameWriter.writeView(put.storedBytes);
       }
     }

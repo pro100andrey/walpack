@@ -35,13 +35,15 @@ Instead of rewriting a multi-megabyte file on every edit or running full SQL B-T
 ### 2. Scatter-Gather Zero-Copy & Fast Paths (`pro_binary` + `IoMode`)
 During multi-item transaction serialization (`buildCommitFrameSegments`):
 1. Fixed-size metadata fields reserve `dataRelOffset` placeholders, then backpatch exact payload offsets using `pro_binary`'s random-access `setUint32` in a single pass.
-2. Large chunk/blob payloads are attached using `BinaryWriter.writeView(...)` + `takeChunks()` — borrowed `Uint8List` buffers are never flattened into an extra intermediate allocation.
+2. Large chunk/blob payloads are attached using `BinaryWriter.writeView(...)` + `takeChunks()` — borrowed `Uint8List` buffers are never flattened into an extra intermediate allocation. Instead of scanning chunk payloads a second time for the frame trailer checksum, `crc32cCombine` algebraically folds each chunk's precomputed `payloadCrc32` into the frame CRC accumulator in $O(\log n)$ GF(2) steps.
 3. For single-delta appends (`appendOp` / `appendOpWith`), `buildSingleOpFrameBytes` bypasses `CommitBuilder` map/list allocations and encodes directly into one pooled `BinaryWriter` buffer.
 4. On native disk (`IoStorageBackend`):
    - `_knownPos` tracks the file descriptor cursor to elide redundant `setPosition` syscalls during sequential WAL appends and streamed reads.
-   - `IoMode.hybrid` (default) executes small reads/writes (`<= 64 KiB`) synchronously on the calling isolate to avoid Dart VM I/O thread-pool roundtrips while delegating large transfers and `flush()` cleanly (or opt into `IoMode.sync` / `IoMode.async`).
+   - `IoStorageBackend.open` opens lazily on the first locked access, avoiding wasted open/reopen pairs, while `close()` skips `flush()` when no buffered writes occurred.
+   - `IoMode.hybrid` (default) executes small/medium reads and writes (`<= 256 KiB`) plus synchronous descriptor opens/closes on the calling isolate to avoid Dart VM I/O thread-pool roundtrips while delegating large transfers and `flush()` cleanly (or opt into `IoMode.sync` / `IoMode.async`).
    - Small adjacent write segments (`<= 4 KiB`) coalesce into a staging buffer while large payloads write directly from their source view.
    - `FastCopyStorageBackend.copyRangeTo` streams unchanged chunks during compaction through a reusable 512 KiB pass-through buffer.
+   - Optional `readCacheBytes` adds an LRU read cache (unmodifiable views invalidated on writes, `sync()`, and `compact()`), and `readChunks(keys)` fetches batches sorted by offset under one shared lock.
 
 ### 3. Multi-Process Coordination (`AsyncMutex` + `GenerationAwareLockStrategy`)
 Sharing a single `.wpk` file across independent OS processes (e.g. GUI Editor + CLI + MCP agent) requires surviving `rename()` inode swaps during compaction:
