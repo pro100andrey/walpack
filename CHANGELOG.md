@@ -11,7 +11,11 @@
     decoder + 64-bit fast-loop) plus native `ZLibChunkCodec`.
   - Scatter-gather commit frames (`writeView` + `takeChunks()`), a
     zero-builder `appendOp()` / `appendOpWith()` fast path, optional
-    `readCacheBytes` LRU cache, and offset-sorted `readChunks()` batch reads.
+    `readCacheBytes` LRU cache, and offset-sorted read-coalesced
+    `readChunks()` batch reads.
+  - Native sorted primary-key binary search (`keysWithPrefix`, `keysInRange`,
+    `readPrefix`, `readRange`) and Snapshot+WAL `int`/`String` secondary indexes
+    (`queryIntIndex`, `queryStringIndex`, `readIntIndex`, `readStringIndex`).
   - `IoStorageBackend` with lazy single open, dirty-tracked `close()`, cursor
     tracking (`_knownPos`), `IoMode` (`hybrid` with `<= 256 KiB` sync path /
     `sync` / `async`), Windows transient-handle support (`keepHandleOpen`),

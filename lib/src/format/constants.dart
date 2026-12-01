@@ -24,6 +24,14 @@ const int frameFlagHasPuts = 1 << 1;
 /// WAL frame flag indicating the frame contains one or more chunk deletes.
 const int frameFlagHasDeletes = 1 << 2;
 
+/// WAL frame flag indicating the metadata section carries secondary index
+/// updates for puts in this frame.
+const int frameFlagHasIndexes = 1 << 3;
+
+/// Superblock flag indicating a Base Index section immediately follows the
+/// Base TOC (`tocOffset + tocLength .. walStartOffset`).
+const int superblockFlagHasBaseIndex = 1 << 0;
+
 /// Default chunk kind for structured/typed domain data.
 const chunkKindData = 0;
 

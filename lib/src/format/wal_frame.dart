@@ -9,6 +9,7 @@ import '../integrity/crc32c.dart';
 import 'constants.dart';
 import 'limits.dart';
 import 'safe_uint64.dart';
+import 'secondary_index.dart';
 import 'toc.dart';
 
 /// A decoded WAL operation record with its sequence number and uncompressed
@@ -84,6 +85,7 @@ final class WalFrame {
     required this.ops,
     required this.putChunks,
     required this.deletedKeys,
+    this.putIndexes = const {},
   });
 
   /// Strictly monotonic transaction sequence number.
@@ -103,6 +105,9 @@ final class WalFrame {
 
   /// Chunk keys deleted by this frame (empty if none).
   final List<String> deletedKeys;
+
+  /// Secondary index updates attached to puts in this frame keyed by chunk key.
+  final Map<String, ChunkIndexData> putIndexes;
 
   @override
   String toString() =>
@@ -151,6 +156,7 @@ final class PendingChunkPut {
     required this.payloadCrc32,
     required this.contentHash,
     required this.storedBytes,
+    this.indexData = ChunkIndexData.empty,
   });
 
   /// Chunk key.
@@ -176,6 +182,9 @@ final class PendingChunkPut {
 
   /// Encoded bytes ready for scatter-gather writing.
   final Uint8List storedBytes;
+
+  /// Secondary index values attached to this chunk put.
+  final ChunkIndexData indexData;
 }
 
 /// Encoded commit frame scatter-gather output plus parsed [frame] index entry.
@@ -234,6 +243,7 @@ final class DecodedFrameMetadata {
     required this.ops,
     required this.putChunks,
     required this.deletedKeys,
+    this.putIndexes = const {},
   });
 
   /// Indexed operations with absolute file offsets.
@@ -244,6 +254,9 @@ final class DecodedFrameMetadata {
 
   /// Deleted chunk keys.
   final List<String> deletedKeys;
+
+  /// Secondary index attributes keyed by chunk key.
+  final Map<String, ChunkIndexData> putIndexes;
 }
 
 /// Builds a scatter-gather `CommitFrame` for [fileOffset] with zero copying of
@@ -298,6 +311,35 @@ EncodedCommitFrame buildCommitFrameSegments({
     metaWriter.writeVarUint(deletes.length);
     for (final key in deletes) {
       metaWriter.writeVarString(key);
+    }
+
+    final indexedOrdinals = <int>[];
+    final putIndexes = <String, ChunkIndexData>{};
+    for (var i = 0; i < puts.length; i++) {
+      final put = puts[i];
+      if (!put.indexData.isEmpty) {
+        indexedOrdinals.add(i);
+        putIndexes[put.key] = put.indexData;
+      }
+    }
+    if (indexedOrdinals.isNotEmpty) {
+      metaWriter.writeVarUint(indexedOrdinals.length);
+      for (final ord in indexedOrdinals) {
+        final idxData = puts[ord].indexData;
+        metaWriter
+          ..writeVarUint(ord)
+          ..writeVarUint(idxData.intIndexes.length);
+        for (final entry in idxData.intIndexes.entries) {
+          metaWriter.writeVarString(entry.key);
+          writeSafeInt64(metaWriter, entry.value);
+        }
+        metaWriter.writeVarUint(idxData.stringIndexes.length);
+        for (final entry in idxData.stringIndexes.entries) {
+          metaWriter
+            ..writeVarString(entry.key)
+            ..writeVarString(entry.value);
+        }
+      }
     }
 
     final indexLen = metaWriter.bytesWritten;
@@ -355,6 +397,9 @@ EncodedCommitFrame buildCommitFrameSegments({
     }
     if (deletes.isNotEmpty) {
       flags |= frameFlagHasDeletes;
+    }
+    if (indexedOrdinals.isNotEmpty) {
+      flags |= frameFlagHasIndexes;
     }
     final totalItems = ops.length + puts.length + deletes.length;
     final clampedItems = totalItems > 65535 ? 65535 : totalItems;
@@ -426,6 +471,9 @@ EncodedCommitFrame buildCommitFrameSegments({
         ops: List<WalOpMeta>.unmodifiable(opMetas),
         putChunks: List<ChunkMeta>.unmodifiable(putMetas),
         deletedKeys: List<String>.unmodifiable(deletes),
+        putIndexes: putIndexes.isEmpty
+            ? const {}
+            : Map<String, ChunkIndexData>.unmodifiable(putIndexes),
       ),
     );
   } finally {
@@ -616,6 +664,7 @@ DecodedFrameMetadata? tryDecodeFrameMetadata({
   required Uint8List metaBytes,
   required int payloadStartInFile,
   required int payloadLen,
+  int frameFlags = 0,
   WalPackLimits limits = const WalPackLimits.standard(),
 }) {
   final dataStartRel = 4 + metaBytes.length;
@@ -700,6 +749,52 @@ DecodedFrameMetadata? tryDecodeFrameMetadata({
       deletes.add(readBoundedVarString(r, limits.maxKeyLength));
     }
 
+    var putIndexes = const <String, ChunkIndexData>{};
+    if ((frameFlags & frameFlagHasIndexes) != 0) {
+      final indexedCount = r.readVarUint();
+      if (indexedCount <= 0 || indexedCount > puts.length) {
+        return null;
+      }
+      final seenOrdinals = <int>{};
+      final parsedIndexes = <String, ChunkIndexData>{};
+      for (var i = 0; i < indexedCount; i++) {
+        final putOrd = r.readVarUint();
+        if (putOrd < 0 || putOrd >= puts.length || !seenOrdinals.add(putOrd)) {
+          return null;
+        }
+        final intCount = r.readVarUint();
+        if (intCount < 0 || intCount > limits.maxEntryCount) {
+          return null;
+        }
+        final ints = <String, int>{};
+        for (var j = 0; j < intCount; j++) {
+          final name = readBoundedVarString(r, limits.maxKeyLength);
+          ints[name] = readSafeInt64(r);
+        }
+        final strCount = r.readVarUint();
+        if (strCount < 0 || strCount > limits.maxEntryCount) {
+          return null;
+        }
+        final strs = <String, String>{};
+        for (var j = 0; j < strCount; j++) {
+          final name = readBoundedVarString(r, limits.maxKeyLength);
+          strs[name] = readBoundedVarString(
+            r,
+            limits.maxKeyLength,
+            allowEmpty: true,
+          );
+        }
+        final data = ChunkIndexData(
+          intIndexes: Map<String, int>.unmodifiable(ints),
+          stringIndexes: Map<String, String>.unmodifiable(strs),
+        );
+        if (!data.isEmpty) {
+          parsedIndexes[puts[putOrd].key] = data;
+        }
+      }
+      putIndexes = Map<String, ChunkIndexData>.unmodifiable(parsedIndexes);
+    }
+
     if (r.availableBytes != 0) {
       return null;
     }
@@ -708,6 +803,7 @@ DecodedFrameMetadata? tryDecodeFrameMetadata({
       ops: List<WalOpMeta>.unmodifiable(ops),
       putChunks: List<ChunkMeta>.unmodifiable(puts),
       deletedKeys: List<String>.unmodifiable(deletes),
+      putIndexes: putIndexes,
     );
   } on Object {
     return null;

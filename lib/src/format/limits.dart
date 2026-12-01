@@ -13,6 +13,7 @@ final class WalPackLimits {
     this.maxChunkRawBytes = 256 * 1024 * 1024,
     this.maxKeyLength = 4096,
     this.maxIndexHeaderBytes = 16 * 1024 * 1024,
+    this.maxBaseIndexBytes = 64 * 1024 * 1024,
   });
 
   /// Default generous production limits suitable for desktop and server packs.
@@ -22,7 +23,8 @@ final class WalPackLimits {
       maxFramePayloadBytes = 256 * 1024 * 1024,
       maxChunkRawBytes = 256 * 1024 * 1024,
       maxKeyLength = 4096,
-      maxIndexHeaderBytes = 16 * 1024 * 1024;
+      maxIndexHeaderBytes = 16 * 1024 * 1024,
+      maxBaseIndexBytes = 64 * 1024 * 1024;
 
   /// Maximum allowed byte length of the Base TOC section (default: 64 MiB).
   final int maxTocBytes;
@@ -44,6 +46,10 @@ final class WalPackLimits {
   /// (default: 16 MiB).
   final int maxIndexHeaderBytes;
 
+  /// Maximum allowed byte length of the compacted Base Index section
+  /// (default: 64 MiB).
+  final int maxBaseIndexBytes;
+
   @override
   String toString() =>
       'WalPackLimits(maxTocBytes: $maxTocBytes, '
@@ -51,5 +57,6 @@ final class WalPackLimits {
       'maxFramePayloadBytes: $maxFramePayloadBytes, '
       'maxChunkRawBytes: $maxChunkRawBytes, '
       'maxKeyLength: $maxKeyLength, '
-      'maxIndexHeaderBytes: $maxIndexHeaderBytes)';
+      'maxIndexHeaderBytes: $maxIndexHeaderBytes, '
+      'maxBaseIndexBytes: $maxBaseIndexBytes)';
 }

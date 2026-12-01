@@ -9,6 +9,7 @@ import '../codec/chunk_codec.dart';
 import '../errors.dart';
 import '../format/constants.dart';
 import '../format/limits.dart';
+import '../format/secondary_index.dart';
 import '../format/superblock.dart';
 import '../format/toc.dart';
 import '../format/wal_frame.dart';
@@ -16,9 +17,13 @@ import '../integrity/crc32c.dart';
 import '../io/io_stub.dart' if (dart.library.io) '../io/io_native.dart';
 import 'commit_builder.dart';
 import 'compactor.dart';
+import 'index_store.dart';
 import 'options.dart';
 import 'results.dart';
 import 'wal_scanner.dart';
+
+const _readCoalesceMaxGap = 4096;
+const int _readCoalesceMaxSpan = 256 * 1024;
 
 /// High-performance, crash-safe, single-file binary container combining an
 /// immutable chunked snapshot with an append-only CRC32-C Write-Ahead Log
@@ -36,6 +41,8 @@ final class WalPack {
     required BinaryWriterPool writerPool,
     required Superblock superblock,
     required Map<String, ChunkMeta> chunks,
+    required SortedKeyIndex sortedKeys,
+    required SecondaryIndexStore indexes,
     required List<WalFrame> walFrames,
     required int walEndOffset,
     required int lastSeq,
@@ -50,6 +57,8 @@ final class WalPack {
            : null,
        _superblock = superblock,
        _chunks = chunks,
+       _sortedKeys = sortedKeys,
+       _indexes = indexes,
        _walFrames = walFrames,
        _walEndOffset = walEndOffset,
        _lastSeq = lastSeq,
@@ -287,6 +296,8 @@ final class WalPack {
       writerPool: writerPool,
       superblock: loaded.superblock,
       chunks: loaded.chunks,
+      sortedKeys: loaded.sortedKeys,
+      indexes: loaded.indexes,
       walFrames: loaded.walFrames,
       walEndOffset: loaded.scan.validEndOffset,
       lastSeq: loaded.lastSeq,
@@ -304,6 +315,8 @@ final class WalPack {
 
   Superblock _superblock;
   Map<String, ChunkMeta> _chunks;
+  SortedKeyIndex _sortedKeys;
+  SecondaryIndexStore _indexes;
   List<WalFrame> _walFrames;
   int _walEndOffset;
   int _lastSeq;
@@ -332,8 +345,86 @@ final class WalPack {
   /// Iterable of all live chunk keys.
   Iterable<String> get chunkKeys => _chunks.keys;
 
+  /// Iterable of all registered integer secondary index names.
+  Iterable<String> get intIndexNames => _indexes.intIndexNames;
+
+  /// Iterable of all registered string secondary index names.
+  Iterable<String> get stringIndexNames => _indexes.stringIndexNames;
+
   /// Snapshot list of all live [ChunkMeta] entries.
   List<ChunkMeta> get chunks => List<ChunkMeta>.unmodifiable(_chunks.values);
+
+  /// Returns live chunk keys matching [prefix] in sorted lexicographic order
+  /// via O(log N + K) binary search.
+  List<String> keysWithPrefix(String prefix, {int? limit}) {
+    _ensureOpen();
+    return _sortedKeys.keysWithPrefix(prefix, limit: limit);
+  }
+
+  /// Returns live chunk keys in `[start, end)` (configurable inclusiveness) in
+  /// sorted lexicographic order via O(log N + K) binary search.
+  List<String> keysInRange({
+    String? start,
+    String? end,
+    bool includeStart = true,
+    bool includeEnd = false,
+    int? limit,
+  }) {
+    _ensureOpen();
+    return _sortedKeys.keysInRange(
+      start: start,
+      end: end,
+      includeStart: includeStart,
+      includeEnd: includeEnd,
+      limit: limit,
+    );
+  }
+
+  /// Returns chunk keys whose secondary integer index [indexName] falls within
+  /// `[min, max]` in ascending `(value, key)` order via O(log N + K) binary
+  /// search.
+  List<String> queryIntIndex(
+    String indexName, {
+    int? min,
+    int? max,
+    bool includeMin = true,
+    bool includeMax = true,
+    int? limit,
+  }) {
+    _ensureOpen();
+    return _indexes.queryInt(
+      indexName,
+      min: min,
+      max: max,
+      includeMin: includeMin,
+      includeMax: includeMax,
+      limit: limit,
+    );
+  }
+
+  /// Returns chunk keys whose secondary string index [indexName] matches
+  /// [prefix] or `[min, max]` in ascending `(value, key)` order via O(log N +
+  /// K) binary search.
+  List<String> queryStringIndex(
+    String indexName, {
+    String? prefix,
+    String? min,
+    String? max,
+    bool includeMin = true,
+    bool includeMax = true,
+    int? limit,
+  }) {
+    _ensureOpen();
+    return _indexes.queryString(
+      indexName,
+      prefix: prefix,
+      min: min,
+      max: max,
+      includeMin: includeMin,
+      includeMax: includeMax,
+      limit: limit,
+    );
+  }
 
   /// Whether this container handle has been closed.
   bool get isClosed => _closed;
@@ -394,49 +485,224 @@ final class WalPack {
   });
 
   /// Batch-reads and decodes multiple chunks identified by [keys] under a
-  /// single shared lock acquisition, sorting disk reads by file offset for
-  /// sequential I/O.
+  /// single shared lock acquisition, sorting reads by file offset and
+  /// coalescing nearby chunks into contiguous disk reads.
   ///
   /// Missing keys are omitted from the returned map. Duplicate keys are
   /// deduplicated automatically.
   Future<Map<String, Uint8List>> readChunks(Iterable<String> keys) =>
-      _mutex.synchronized(() async {
+      _mutex.synchronized(() => _readChunksLocked(keys));
+
+  /// Finds keys starting with [prefix] via binary search and batch-reads their
+  /// decoded payloads in a single coalesced pass.
+  Future<Map<String, Uint8List>> readPrefix(String prefix, {int? limit}) =>
+      _mutex.synchronized(() {
         _ensureOpen();
-        final result = <String, Uint8List>{};
-        final misses = <ChunkMeta>[];
-        final seen = <String>{};
-        final cache = _readCache;
-
-        for (final key in keys) {
-          if (!seen.add(key)) {
-            continue;
-          }
-          final meta = _chunks[key];
-          if (meta == null) {
-            continue;
-          }
-          if (cache != null) {
-            final cached = cache.get(key);
-            if (cached != null) {
-              result[key] = cached;
-              continue;
-            }
-          }
-          misses.add(meta);
+        final keys = _sortedKeys.keysWithPrefix(prefix, limit: limit);
+        if (keys.isEmpty) {
+          return Future<Map<String, Uint8List>>.value(const {});
         }
-
-        if (misses.isNotEmpty) {
-          misses.sort((a, b) => a.offset.compareTo(b.offset));
-          await _lockStrategy.withSharedLock(() async {
-            for (final meta in misses) {
-              final raw = await _readAndDecodeChunk(meta);
-              result[meta.key] = cache != null ? cache.put(meta.key, raw) : raw;
-            }
-          });
-        }
-
-        return result;
+        return _readChunksLocked(keys);
       });
+
+  /// Finds keys within `[start, end)` via binary search and batch-reads their
+  /// decoded payloads in a single coalesced pass.
+  Future<Map<String, Uint8List>> readRange({
+    String? start,
+    String? end,
+    bool includeStart = true,
+    bool includeEnd = false,
+    int? limit,
+  }) => _mutex.synchronized(() {
+    _ensureOpen();
+    final keys = _sortedKeys.keysInRange(
+      start: start,
+      end: end,
+      includeStart: includeStart,
+      includeEnd: includeEnd,
+      limit: limit,
+    );
+    if (keys.isEmpty) {
+      return Future<Map<String, Uint8List>>.value(const {});
+    }
+    return _readChunksLocked(keys);
+  });
+
+  /// Queries secondary integer index [indexName] via binary search and
+  /// batch-reads matching chunks in a single coalesced pass.
+  Future<Map<String, Uint8List>> readIntIndex(
+    String indexName, {
+    int? min,
+    int? max,
+    bool includeMin = true,
+    bool includeMax = true,
+    int? limit,
+  }) => _mutex.synchronized(() {
+    _ensureOpen();
+    final keys = _indexes.queryInt(
+      indexName,
+      min: min,
+      max: max,
+      includeMin: includeMin,
+      includeMax: includeMax,
+      limit: limit,
+    );
+    if (keys.isEmpty) {
+      return Future<Map<String, Uint8List>>.value(const {});
+    }
+    return _readChunksLocked(keys);
+  });
+
+  /// Queries secondary string index [indexName] via binary search and
+  /// batch-reads matching chunks in a single coalesced pass.
+  Future<Map<String, Uint8List>> readStringIndex(
+    String indexName, {
+    String? prefix,
+    String? min,
+    String? max,
+    bool includeMin = true,
+    bool includeMax = true,
+    int? limit,
+  }) => _mutex.synchronized(() {
+    _ensureOpen();
+    final keys = _indexes.queryString(
+      indexName,
+      prefix: prefix,
+      min: min,
+      max: max,
+      includeMin: includeMin,
+      includeMax: includeMax,
+      limit: limit,
+    );
+    if (keys.isEmpty) {
+      return Future<Map<String, Uint8List>>.value(const {});
+    }
+    return _readChunksLocked(keys);
+  });
+
+  Future<Map<String, Uint8List>> _readChunksLocked(
+    Iterable<String> keys,
+  ) async {
+    _ensureOpen();
+    final result = <String, Uint8List>{};
+    final orderedKeys = <String>[];
+    final misses = <ChunkMeta>[];
+    final seen = <String>{};
+    final cache = _readCache;
+
+    for (final key in keys) {
+      if (!seen.add(key)) {
+        continue;
+      }
+      final meta = _chunks[key];
+      if (meta == null) {
+        continue;
+      }
+      orderedKeys.add(key);
+      if (cache != null) {
+        final cached = cache.get(key);
+        if (cached != null) {
+          result[key] = cached;
+          continue;
+        }
+      }
+      misses.add(meta);
+    }
+
+    if (misses.isEmpty) {
+      return result;
+    }
+
+    misses.sort((a, b) => a.offset.compareTo(b.offset));
+    await _lockStrategy.withSharedLock(() async {
+      var idx = 0;
+      while (idx < misses.length) {
+        final first = misses[idx];
+        if (first.storedLength == 0 ||
+            first.storedLength >= _readCoalesceMaxSpan) {
+          final raw = await _readAndDecodeChunk(first);
+          result[first.key] = cache != null ? cache.put(first.key, raw) : raw;
+          idx++;
+          continue;
+        }
+
+        final spanStart = first.offset;
+        var spanEnd = spanStart + first.storedLength;
+        var endIdx = idx + 1;
+        while (endIdx < misses.length) {
+          final next = misses[endIdx];
+          final nextEnd = next.offset + next.storedLength;
+          if (next.offset - spanEnd <= _readCoalesceMaxGap &&
+              nextEnd - spanStart <= _readCoalesceMaxSpan) {
+            if (nextEnd > spanEnd) {
+              spanEnd = nextEnd;
+            }
+            endIdx++;
+          } else {
+            break;
+          }
+        }
+
+        if (endIdx == idx + 1) {
+          final raw = await _readAndDecodeChunk(first);
+          result[first.key] = cache != null ? cache.put(first.key, raw) : raw;
+        } else {
+          final spanBytes = await _backend.readAt(
+            spanStart,
+            spanEnd - spanStart,
+          );
+          for (var k = idx; k < endIdx; k++) {
+            final meta = misses[k];
+            if (meta.rawLength > _options.limits.maxChunkRawBytes) {
+              throw WalPackCorruptException(
+                'Chunk "${meta.key}" rawLength (${meta.rawLength}) exceeds '
+                'maxChunkRawBytes (${_options.limits.maxChunkRawBytes})',
+              );
+            }
+            final rel = meta.offset - spanStart;
+            final storedView = Uint8List.sublistView(
+              spanBytes,
+              rel,
+              rel + meta.storedLength,
+            );
+            if (_options.verifyChecksumOnRead) {
+              final computed = crc32c(storedView);
+              if (computed != meta.payloadCrc32) {
+                throw WalPackCorruptException(
+                  'Chunk "${meta.key}" CRC32-C mismatch: '
+                  'stored=0x${meta.payloadCrc32.toRadixString(16)}, '
+                  'computed=0x${computed.toRadixString(16)}',
+                );
+              }
+            }
+            final Uint8List raw;
+            if (meta.codecId == codecIdNone) {
+              if (storedView.length != meta.rawLength) {
+                throw WalPackCodecException(
+                  'Raw length mismatch for uncompressed chunk: '
+                  'got ${storedView.length}, expected ${meta.rawLength}',
+                );
+              }
+              raw = Uint8List.fromList(storedView);
+            } else {
+              raw = _codecs
+                  .require(meta.codecId)
+                  .decode(storedView, meta.rawLength);
+            }
+            result[meta.key] = cache != null ? cache.put(meta.key, raw) : raw;
+          }
+        }
+        idx = endIdx;
+      }
+    });
+
+    if (orderedKeys.length <= 1) {
+      return result;
+    }
+    return <String, Uint8List>{
+      for (final key in orderedKeys) key: result[key]!,
+    };
+  }
 
   /// Reads chunk [key] and decodes it via [decode] using a `pro_binary`
   /// [BinaryReader], returning `null` if [key] does not exist.
@@ -692,10 +958,20 @@ final class WalPack {
     int? codecId,
     int kind = chunkKindData,
     int flags = 0,
+    Map<String, int>? intIndexes,
+    Map<String, String>? stringIndexes,
     int? expectedSeq,
     bool? flush,
   }) => commit(
-    (tx) => tx.putChunk(key, data, codecId: codecId, kind: kind, flags: flags),
+    (tx) => tx.putChunk(
+      key,
+      data,
+      codecId: codecId,
+      kind: kind,
+      flags: flags,
+      intIndexes: intIndexes,
+      stringIndexes: stringIndexes,
+    ),
     expectedSeq: expectedSeq,
     flush: flush,
   );
@@ -708,6 +984,8 @@ final class WalPack {
     int kind = chunkKindData,
     int flags = 0,
     int initialBufferSize = 1024,
+    Map<String, int>? intIndexes,
+    Map<String, String>? stringIndexes,
     int? expectedSeq,
     bool? flush,
   }) => commit(
@@ -718,6 +996,8 @@ final class WalPack {
       kind: kind,
       flags: flags,
       initialBufferSize: initialBufferSize,
+      intIndexes: intIndexes,
+      stringIndexes: stringIndexes,
     ),
     expectedSeq: expectedSeq,
     flush: flush,
@@ -915,21 +1195,48 @@ final class WalPack {
             'Base TOC entryCount (${sb.entryCount}) exceeds maxEntryCount '
             '(${_options.limits.maxEntryCount})',
           );
-        } else if (sb.tocLength > 0) {
+        } else if (sb.indexLength > _options.limits.maxBaseIndexBytes) {
+          errors.add(
+            'Base Index length (${sb.indexLength}) exceeds maxBaseIndexBytes '
+            '(${_options.limits.maxBaseIndexBytes})',
+          );
+        } else if (sb.tocLength > 0 || sb.hasBaseIndex) {
           try {
-            final tocBytes = await _backend.readAt(sb.tocOffset, sb.tocLength);
-            if (crc32c(tocBytes) != sb.tocCrc32) {
-              errors.add('Base TOC CRC32-C mismatch');
-            } else {
-              decodeToc(
-                tocBytes,
-                sb.entryCount,
-                limits: _options.limits,
-                expectedTocOffset: sb.tocOffset,
+            final headerLen = sb.walStartOffset - sb.tocOffset;
+            final sectionBytes = await _backend.readAt(sb.tocOffset, headerLen);
+            final tocBytes = sb.hasBaseIndex
+                ? Uint8List.sublistView(sectionBytes, 0, sb.tocLength)
+                : sectionBytes;
+            List<ChunkMeta>? tocEntries;
+            if (sb.tocLength > 0) {
+              if (crc32c(tocBytes) != sb.tocCrc32) {
+                errors.add('Base TOC CRC32-C mismatch');
+              } else {
+                tocEntries = decodeToc(
+                  tocBytes,
+                  sb.entryCount,
+                  limits: _options.limits,
+                  expectedTocOffset: sb.tocOffset,
+                );
+              }
+            }
+            if (sb.hasBaseIndex) {
+              final idxBytes = Uint8List.sublistView(
+                sectionBytes,
+                sb.tocLength,
               );
+              if (crc32c(idxBytes) != sb.indexCrc32) {
+                errors.add('Base Index CRC32-C mismatch');
+              } else if (tocEntries != null) {
+                decodeBaseIndex(
+                  idxBytes,
+                  tocEntries: tocEntries,
+                  limits: _options.limits,
+                );
+              }
             }
           } on Object catch (error) {
-            errors.add('Base TOC verification failed: $error');
+            errors.add('Base TOC/Index verification failed: $error');
           }
         }
 
@@ -1102,6 +1409,8 @@ final class WalPack {
         );
         _superblock = reloaded.superblock;
         _chunks = reloaded.chunks;
+        _sortedKeys = reloaded.sortedKeys;
+        _indexes = reloaded.indexes;
         _walFrames = reloaded.walFrames;
         _walEndOffset = reloaded.scan.validEndOffset;
         _lastSeq = reloaded.lastSeq;
@@ -1165,6 +1474,7 @@ final class WalPack {
       backend: _backend,
       currentSuperblock: _superblock,
       liveChunks: _chunks,
+      currentIndexes: _indexes,
       currentWalFrames: _walFrames,
       currentLastSeq: _lastSeq,
       options: _options,
@@ -1174,6 +1484,8 @@ final class WalPack {
     );
     _superblock = output.superblock;
     _chunks = output.chunks;
+    _sortedKeys = SortedKeyIndex.fromSnapshotKeys(output.sortedKeys);
+    _indexes = output.indexes;
     _walFrames = output.walFrames;
     _walEndOffset = output.walEndOffset;
     _lastSeq = _walFrames.isEmpty ? _superblock.baseSeq : _walFrames.last.seq;
@@ -1189,10 +1501,17 @@ final class WalPack {
     final cache = _readCache;
     for (final key in frame.deletedKeys) {
       _chunks.remove(key);
+      _sortedKeys.remove(key);
+      _indexes.applyChunkDelete(key);
       cache?.remove(key);
     }
     for (final put in frame.putChunks) {
       _chunks[put.key] = put;
+      _sortedKeys.add(put.key);
+      _indexes.applyChunkPut(
+        put.key,
+        frame.putIndexes[put.key] ?? ChunkIndexData.empty,
+      );
       cache?.remove(put.key);
     }
     _lastSeq = frame.seq;
@@ -1202,6 +1521,8 @@ final class WalPack {
 typedef _LoadedContainer = ({
   Superblock superblock,
   Map<String, ChunkMeta> chunks,
+  SortedKeyIndex sortedKeys,
+  SecondaryIndexStore indexes,
   List<WalFrame> walFrames,
   WalScanResult scan,
   int lastSeq,
@@ -1313,10 +1634,23 @@ Future<_LoadedContainer> _loadFullFromBackend({
       '(${limits.maxEntryCount})',
     );
   }
+  if (sb.indexLength > limits.maxBaseIndexBytes) {
+    throw WalPackCorruptException(
+      'Base Index length (${sb.indexLength}) exceeds maxBaseIndexBytes '
+      '(${limits.maxBaseIndexBytes})',
+    );
+  }
 
   final chunks = <String, ChunkMeta>{};
+  late final SortedKeyIndex sortedKeys;
+  late final SecondaryIndexStore indexes;
+
   if (sb.entryCount > 0) {
-    final tocBytes = await backend.readAt(sb.tocOffset, sb.tocLength);
+    final headerLen = sb.walStartOffset - sb.tocOffset;
+    final sectionBytes = await backend.readAt(sb.tocOffset, headerLen);
+    final tocBytes = sb.hasBaseIndex
+        ? Uint8List.sublistView(sectionBytes, 0, sb.tocLength)
+        : sectionBytes;
     final computedTocCrc = crc32c(tocBytes);
     if (computedTocCrc != sb.tocCrc32) {
       throw WalPackCorruptException(
@@ -1325,18 +1659,45 @@ Future<_LoadedContainer> _loadFullFromBackend({
         'computed=0x${computedTocCrc.toRadixString(16)}',
       );
     }
-    for (final meta in decodeToc(
+    final tocEntries = decodeToc(
       tocBytes,
       sb.entryCount,
       limits: limits,
       expectedTocOffset: sb.tocOffset,
-    )) {
-      chunks[meta.key] = meta;
-    }
-  } else if (sb.tocLength != 0) {
-    throw const WalPackCorruptException(
-      'Non-zero tocLength for empty entryCount',
     );
+    final keysList = <String>[];
+    for (final meta in tocEntries) {
+      chunks[meta.key] = meta;
+      keysList.add(meta.key);
+    }
+    sortedKeys = SortedKeyIndex.fromSnapshotKeys(keysList);
+
+    if (sb.hasBaseIndex) {
+      final idxBytes = Uint8List.sublistView(sectionBytes, sb.tocLength);
+      final computedIdxCrc = crc32c(idxBytes);
+      if (computedIdxCrc != sb.indexCrc32) {
+        throw WalPackCorruptException(
+          'Base Index CRC32-C mismatch: '
+          'stored=0x${sb.indexCrc32.toRadixString(16)}, '
+          'computed=0x${computedIdxCrc.toRadixString(16)}',
+        );
+      }
+      final decodedIdx = decodeBaseIndex(
+        idxBytes,
+        tocEntries: tocEntries,
+        limits: limits,
+      );
+      indexes = SecondaryIndexStore.fromBaseIndex(decodedIdx);
+    } else {
+      indexes = SecondaryIndexStore.empty();
+    }
+  } else if (sb.tocLength != 0 || sb.hasBaseIndex) {
+    throw const WalPackCorruptException(
+      'Non-zero tocLength or Base Index for empty entryCount',
+    );
+  } else {
+    sortedKeys = SortedKeyIndex.empty();
+    indexes = SecondaryIndexStore.empty();
   }
 
   final scan = await scanWalTail(
@@ -1359,9 +1720,16 @@ Future<_LoadedContainer> _loadFullFromBackend({
   for (final frame in walFrames) {
     for (final key in frame.deletedKeys) {
       chunks.remove(key);
+      sortedKeys.remove(key);
+      indexes.applyChunkDelete(key);
     }
     for (final put in frame.putChunks) {
       chunks[put.key] = put;
+      sortedKeys.add(put.key);
+      indexes.applyChunkPut(
+        put.key,
+        frame.putIndexes[put.key] ?? ChunkIndexData.empty,
+      );
     }
     lastSeq = frame.seq;
   }
@@ -1369,6 +1737,8 @@ Future<_LoadedContainer> _loadFullFromBackend({
   return (
     superblock: sb,
     chunks: chunks,
+    sortedKeys: sortedKeys,
+    indexes: indexes,
     walFrames: walFrames,
     scan: scan,
     lastSeq: lastSeq,

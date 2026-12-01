@@ -5,6 +5,7 @@ import 'package:pro_binary/pro_binary.dart';
 import '../codec/chunk_codec.dart';
 import '../format/constants.dart';
 import '../format/limits.dart';
+import '../format/secondary_index.dart';
 import '../format/wal_frame.dart';
 import '../integrity/content_hash.dart';
 import '../integrity/crc32c.dart';
@@ -35,6 +36,53 @@ void _validateKeyAndSize({
   RangeError.checkValueInInterval(flags, 0, 65535, 'flags');
 }
 
+ChunkIndexData _validateAndBuildIndexData({
+  required Map<String, int>? intIndexes,
+  required Map<String, String>? stringIndexes,
+  required WalPackLimits limits,
+}) {
+  final hasInts = intIndexes != null && intIndexes.isNotEmpty;
+  final hasStrs = stringIndexes != null && stringIndexes.isNotEmpty;
+  if (!hasInts && !hasStrs) {
+    return ChunkIndexData.empty;
+  }
+  if (hasInts) {
+    for (final name in intIndexes.keys) {
+      if (name.isEmpty || name.length > limits.maxKeyLength) {
+        throw ArgumentError.value(
+          name,
+          'intIndexes',
+          'Index name length must be in 1..${limits.maxKeyLength}',
+        );
+      }
+    }
+  }
+  if (hasStrs) {
+    for (final entry in stringIndexes.entries) {
+      if (entry.key.isEmpty || entry.key.length > limits.maxKeyLength) {
+        throw ArgumentError.value(
+          entry.key,
+          'stringIndexes',
+          'Index name length must be in 1..${limits.maxKeyLength}',
+        );
+      }
+      if (entry.value.length > limits.maxKeyLength) {
+        throw ArgumentError.value(
+          entry.value,
+          'stringIndexes',
+          'Indexed string value length must be <= ${limits.maxKeyLength}',
+        );
+      }
+    }
+  }
+  return ChunkIndexData(
+    intIndexes: hasInts ? Map<String, int>.unmodifiable(intIndexes) : const {},
+    stringIndexes: hasStrs
+        ? Map<String, String>.unmodifiable(stringIndexes)
+        : const {},
+  );
+}
+
 PendingChunkPut _encodeChunkPut({
   required String key,
   required Uint8List data,
@@ -45,12 +93,19 @@ PendingChunkPut _encodeChunkPut({
   required int minCompressBytes,
   required CodecRegistry codecs,
   required WalPackLimits limits,
+  Map<String, int>? intIndexes,
+  Map<String, String>? stringIndexes,
 }) {
   _validateKeyAndSize(
     key: key,
     byteLength: data.length,
     kind: kind,
     flags: flags,
+    limits: limits,
+  );
+  final indexData = _validateAndBuildIndexData(
+    intIndexes: intIndexes,
+    stringIndexes: stringIndexes,
     limits: limits,
   );
 
@@ -80,6 +135,7 @@ PendingChunkPut _encodeChunkPut({
     payloadCrc32: payloadCrc,
     contentHash: contentHash,
     storedBytes: storedBytes,
+    indexData: indexData,
   );
 }
 
@@ -148,6 +204,8 @@ final class CommitBuilder {
     int? codecId,
     int kind = chunkKindData,
     int flags = 0,
+    Map<String, int>? intIndexes,
+    Map<String, String>? stringIndexes,
   }) {
     final entry = _encodeChunkPut(
       key: key,
@@ -159,6 +217,8 @@ final class CommitBuilder {
       minCompressBytes: _minCompressBytes,
       codecs: _codecs,
       limits: _limits,
+      intIndexes: intIndexes,
+      stringIndexes: stringIndexes,
     );
     _deletes.remove(key);
     _puts[key] = entry;
@@ -173,12 +233,22 @@ final class CommitBuilder {
     int kind = chunkKindData,
     int flags = 0,
     int initialBufferSize = 1024,
+    Map<String, int>? intIndexes,
+    Map<String, String>? stringIndexes,
   }) {
     final writer = _writerPool.acquireInstance(initialBufferSize);
     try {
       encode(writer);
       final raw = writer.takeBytes(copy: true);
-      putChunk(key, raw, codecId: codecId, kind: kind, flags: flags);
+      putChunk(
+        key,
+        raw,
+        codecId: codecId,
+        kind: kind,
+        flags: flags,
+        intIndexes: intIndexes,
+        stringIndexes: stringIndexes,
+      );
     } finally {
       _writerPool.releaseInstance(writer);
     }
@@ -318,6 +388,8 @@ final class CompactBuilder {
     int? codecId,
     int kind = chunkKindData,
     int flags = 0,
+    Map<String, int>? intIndexes,
+    Map<String, String>? stringIndexes,
   }) {
     final entry = _encodeChunkPut(
       key: key,
@@ -329,6 +401,8 @@ final class CompactBuilder {
       minCompressBytes: _minCompressBytes,
       codecs: _codecs,
       limits: _limits,
+      intIndexes: intIndexes,
+      stringIndexes: stringIndexes,
     );
     _deletes.remove(key);
     _overrides[key] = entry;
@@ -343,6 +417,8 @@ final class CompactBuilder {
     int kind = chunkKindData,
     int flags = 0,
     int initialBufferSize = 1024,
+    Map<String, int>? intIndexes,
+    Map<String, String>? stringIndexes,
   }) {
     final writer = _writerPool.acquireInstance(initialBufferSize);
     try {
@@ -353,6 +429,8 @@ final class CompactBuilder {
         codecId: codecId,
         kind: kind,
         flags: flags,
+        intIndexes: intIndexes,
+        stringIndexes: stringIndexes,
       );
     } finally {
       _writerPool.releaseInstance(writer);

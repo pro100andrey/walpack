@@ -5,11 +5,13 @@ import 'package:pro_binary/pro_binary.dart';
 
 import '../backend/storage_backend.dart';
 import '../format/constants.dart';
+import '../format/secondary_index.dart';
 import '../format/superblock.dart';
 import '../format/toc.dart';
 import '../format/wal_frame.dart';
 import '../integrity/crc32c.dart';
 import 'commit_builder.dart';
+import 'index_store.dart';
 import 'options.dart';
 
 final _zeroSuperblock = Uint8List(superblockSize);
@@ -22,6 +24,8 @@ final class CompactionOutput {
   const CompactionOutput({
     required this.superblock,
     required this.chunks,
+    required this.sortedKeys,
+    required this.indexes,
     required this.walFrames,
     required this.walEndOffset,
   });
@@ -32,6 +36,12 @@ final class CompactionOutput {
   /// Updated live chunk map pointing into the new compacted snapshot.
   final Map<String, ChunkMeta> chunks;
 
+  /// Sorted live primary keys matching the compacted Base TOC order.
+  final List<String> sortedKeys;
+
+  /// Updated live secondary indexes for the compacted snapshot.
+  final SecondaryIndexStore indexes;
+
   /// Retained WAL frames (usually empty unless `retainOpsAfterSeq` was set).
   final List<WalFrame> walFrames;
 
@@ -40,13 +50,14 @@ final class CompactionOutput {
 }
 
 /// Rebuilds the container via Copy-on-Write (`atomicReplace`), streaming
-/// unchanged live chunks in bounded 64 KiB slices without decompression or
+/// unchanged live chunks in bounded slices without decompression or
 /// recompression, pruning overwritten/deleted chunks, and advancing
 /// `generation`.
 Future<CompactionOutput> compactContainer({
   required StorageBackend backend,
   required Superblock currentSuperblock,
   required Map<String, ChunkMeta> liveChunks,
+  required SecondaryIndexStore currentIndexes,
   required List<WalFrame> currentWalFrames,
   required int currentLastSeq,
   required WalPackOptions options,
@@ -117,6 +128,7 @@ Future<CompactionOutput> compactContainer({
   }
 
   late Superblock newSuperblock;
+  late SecondaryIndexStore nextIndexes;
   final newChunks = <String, ChunkMeta>{};
   final newWalFrames = <WalFrame>[];
   var newWalEndOffset = superblockSize;
@@ -207,7 +219,46 @@ Future<CompactionOutput> compactContainer({
       await temp.writeSegmentsAt(tocOffset, [tocBytes]);
     }
     final tocCrc = tocBytes.isEmpty ? 0 : crc32c(tocBytes);
-    final walStartOffset = tocOffset + tocBytes.length;
+
+    nextIndexes = currentIndexes.isEmpty && overrides.isEmpty
+        ? SecondaryIndexStore.empty()
+        : currentIndexes.clone();
+    if (!nextIndexes.isEmpty || overrides.isNotEmpty) {
+      for (final deletedKey in deletes) {
+        nextIndexes.applyChunkDelete(deletedKey);
+      }
+      for (final override in overrides.values) {
+        nextIndexes.applyChunkPut(override.key, override.indexData);
+      }
+    }
+
+    var indexBytes = Uint8List(0);
+    if (!nextIndexes.isEmpty && sortedKeys.isNotEmpty) {
+      final keyToOrdinal = <String, int>{};
+      for (var i = 0; i < sortedKeys.length; i++) {
+        keyToOrdinal[sortedKeys[i]] = i;
+      }
+      final exported = nextIndexes.exportForCompaction(keyToOrdinal);
+      if (exported.intIndexes.isNotEmpty || exported.stringIndexes.isNotEmpty) {
+        final idxWriter = writerPool.acquireInstance(sortedKeys.length * 16);
+        try {
+          indexBytes = encodeBaseIndex(
+            intIndexes: exported.intIndexes,
+            stringIndexes: exported.stringIndexes,
+            writer: idxWriter,
+          );
+        } finally {
+          writerPool.releaseInstance(idxWriter);
+        }
+      }
+    }
+
+    final indexOffset = tocOffset + tocBytes.length;
+    if (indexBytes.isNotEmpty) {
+      await temp.writeSegmentsAt(indexOffset, [indexBytes]);
+    }
+    final indexCrc = indexBytes.isEmpty ? 0 : crc32c(indexBytes);
+    final walStartOffset = indexOffset + indexBytes.length;
 
     var walCursor = walStartOffset;
     for (final retained in retainedPendingFrames) {
@@ -227,8 +278,9 @@ Future<CompactionOutput> compactContainer({
 
     newSuperblock = Superblock(
       formatVersion: walPackFormatVersion,
-      flags: currentSuperblock.flags,
+      flags: indexBytes.isEmpty ? 0 : superblockFlagHasBaseIndex,
       appId: currentSuperblock.appId,
+      indexCrc32: indexCrc,
       generation: currentSuperblock.generation + 1,
       tocOffset: tocOffset,
       tocLength: tocBytes.length,
@@ -251,6 +303,8 @@ Future<CompactionOutput> compactContainer({
   return CompactionOutput(
     superblock: newSuperblock,
     chunks: newChunks,
+    sortedKeys: sortedKeys,
+    indexes: nextIndexes,
     walFrames: newWalFrames,
     walEndOffset: newWalEndOffset,
   );

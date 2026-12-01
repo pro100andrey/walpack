@@ -142,13 +142,26 @@ List<ChunkMeta> decodeToc(
 
   final r = BinaryReader(bytes);
   final entries = <ChunkMeta>[];
-  final seenKeys = <String>{};
+  String? prevKey;
+  Set<String>? seenKeys;
   try {
     for (var i = 0; i < entryCount; i++) {
       final key = readBoundedVarString(r, limits.maxKeyLength);
-      if (!seenKeys.add(key)) {
-        throw WalPackCorruptException('Duplicate key "$key" in Base TOC');
+      if (seenKeys != null) {
+        if (!seenKeys.add(key)) {
+          throw WalPackCorruptException('Duplicate key "$key" in Base TOC');
+        }
+      } else if (prevKey != null) {
+        final cmp = prevKey.compareTo(key);
+        if (cmp == 0) {
+          throw WalPackCorruptException('Duplicate key "$key" in Base TOC');
+        }
+        if (cmp > 0) {
+          // Out-of-order TOC fallback: switch to Set verification once.
+          seenKeys = <String>{for (final e in entries) e.key, key};
+        }
       }
+      prevKey = key;
       final kind = r.readUint8();
       final codecId = r.readUint8();
       final flags = r.readUint16(.little);

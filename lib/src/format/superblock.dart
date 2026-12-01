@@ -23,6 +23,7 @@ final class Superblock {
     required this.walStartOffset,
     required this.baseSeq,
     required this.entryCount,
+    this.indexCrc32 = 0,
   });
 
   /// Creates an initial empty [Superblock] for a newly initialized container.
@@ -42,11 +43,23 @@ final class Superblock {
   /// Container binary format version.
   final int formatVersion;
 
-  /// Reserved header flags.
+  /// Header bitmask (`superblockFlagHasBaseIndex`, etc.).
   final int flags;
 
   /// Optional 4-character ASCII application identifier (`null` if unset).
   final String? appId;
+
+  /// CRC32-C checksum of the Base Index section (`0` if absent).
+  final int indexCrc32;
+
+  /// Whether this compacted snapshot includes a Base Index section.
+  bool get hasBaseIndex => (flags & superblockFlagHasBaseIndex) != 0;
+
+  /// Byte offset where the optional Base Index section begins.
+  int get indexOffset => tocOffset + tocLength;
+
+  /// Byte length of the optional Base Index section (`0` if absent).
+  int get indexLength => walStartOffset - indexOffset;
 
   /// Monotonically incremented compaction generation (`>= 1`).
   final int generation;
@@ -113,7 +126,7 @@ Uint8List encodeSuperblock(Superblock superblock, {BinaryWriter? writer}) {
     ..writeUint16(superblock.formatVersion, .little)
     ..writeUint16(superblock.flags, .little)
     ..writeBytes(appBytes)
-    ..writeUint32(0, .little); // reserved0
+    ..writeUint32(superblock.indexCrc32, .little);
   writeSafeUint64(w, superblock.generation);
   writeSafeUint64(w, superblock.tocOffset);
   w
@@ -176,7 +189,7 @@ Superblock decodeSuperblock(Uint8List bytes) {
   final a1 = r.readUint8();
   final a2 = r.readUint8();
   final a3 = r.readUint8();
-  r.skip(4); // reserved0
+  final indexCrc32 = r.readUint32(.little);
   final generation = readSafeUint64(r);
   final tocOffset = readSafeUint64(r);
   final tocLength = r.readUint32(.little);
@@ -204,10 +217,19 @@ Superblock decodeSuperblock(Uint8List bytes) {
       'Invalid superblock tocOffset: $tocOffset',
     );
   }
-  if (walStartOffset != tocOffset + tocLength) {
+  final hasBaseIndex = (flags & superblockFlagHasBaseIndex) != 0;
+  final expectedIndexOffset = tocOffset + tocLength;
+  if (!hasBaseIndex) {
+    if (walStartOffset != expectedIndexOffset || indexCrc32 != 0) {
+      throw WalPackCorruptException(
+        'Superblock walStartOffset ($walStartOffset) != '
+        'tocOffset ($tocOffset) + tocLength ($tocLength)',
+      );
+    }
+  } else if (walStartOffset <= expectedIndexOffset) {
     throw WalPackCorruptException(
-      'Superblock walStartOffset ($walStartOffset) != '
-      'tocOffset ($tocOffset) + tocLength ($tocLength)',
+      'Superblock walStartOffset ($walStartOffset) must exceed '
+      'tocOffset ($tocOffset) + tocLength ($tocLength) when Base Index present',
     );
   }
 
@@ -222,6 +244,7 @@ Superblock decodeSuperblock(Uint8List bytes) {
     formatVersion: formatVersion,
     flags: flags,
     appId: appId,
+    indexCrc32: indexCrc32,
     generation: generation,
     tocOffset: tocOffset,
     tocLength: tocLength,

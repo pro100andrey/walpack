@@ -27,6 +27,24 @@ void main() {
       for (final expected in values) {
         expect(readSafeUint64(r), equals(expected));
       }
+
+      final signedValues = [
+        -9007199254740991,
+        -4294967296,
+        -1,
+        0,
+        1,
+        4294967296,
+        9007199254740991,
+      ];
+      final sw = BinaryWriter();
+      for (final v in signedValues) {
+        writeSafeInt64(sw, v);
+      }
+      final sr = BinaryReader(sw.takeBytes());
+      for (final expected in signedValues) {
+        expect(readSafeInt64(sr), equals(expected));
+      }
     });
   });
 
@@ -34,7 +52,7 @@ void main() {
     test('roundtrips 64-byte header and detects corruption/mismatch', () {
       const sb = Superblock(
         formatVersion: walPackFormatVersion,
-        flags: 7,
+        flags: 6,
         appId: 'PICO',
         generation: 12,
         tocOffset: 4096,
@@ -52,6 +70,8 @@ void main() {
       expect(decoded.formatVersion, sb.formatVersion);
       expect(decoded.flags, sb.flags);
       expect(decoded.appId, 'PICO');
+      expect(decoded.indexCrc32, 0);
+      expect(decoded.hasBaseIndex, isFalse);
       expect(decoded.generation, 12);
       expect(decoded.tocOffset, 4096);
       expect(decoded.tocLength, 512);
@@ -59,6 +79,25 @@ void main() {
       expect(decoded.walStartOffset, 4608);
       expect(decoded.baseSeq, 999);
       expect(decoded.entryCount, 15);
+
+      const indexedSb = Superblock(
+        formatVersion: walPackFormatVersion,
+        flags: superblockFlagHasBaseIndex,
+        appId: 'INDX',
+        indexCrc32: 0x11223344,
+        generation: 3,
+        tocOffset: 4096,
+        tocLength: 512,
+        tocCrc32: 0xAABBCCDD,
+        walStartOffset: 4864,
+        baseSeq: 120,
+        entryCount: 15,
+      );
+      final decodedIndexed = decodeSuperblock(encodeSuperblock(indexedSb));
+      expect(decodedIndexed.hasBaseIndex, isTrue);
+      expect(decodedIndexed.indexCrc32, 0x11223344);
+      expect(decodedIndexed.indexOffset, 4608);
+      expect(decodedIndexed.indexLength, 256);
 
       // Corrupt CRC
       final badCrc = Uint8List.fromList(encoded)..[20] ^= 0x01;

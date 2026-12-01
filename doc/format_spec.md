@@ -15,9 +15,11 @@ Offset 0
 +-------------------------------------------------------------------+
 | 2. Immutable Chunk Region (offset 64 .. tocOffset, 8B aligned)    |
 +-------------------------------------------------------------------+
-| 3. Base TOC (tocOffset .. walStartOffset)                         |
+| 3. Base TOC (tocOffset .. tocOffset + tocLength, sorted by key)   |
 +-------------------------------------------------------------------+
-| 4. Append-Only WAL Tail (walStartOffset .. EOF)                   |
+| 4. Optional Base Index (indexOffset .. walStartOffset, CRC-sealed)|
++-------------------------------------------------------------------+
+| 5. Append-Only WAL Tail (walStartOffset .. EOF)                   |
 |    [CommitFrame seq=baseSeq+1] [CommitFrame seq=baseSeq+2] ...    |
 +-------------------------------------------------------------------+
 ```
@@ -30,14 +32,14 @@ Offset 0
 | --- | --- | --- | --- | --- |
 | `0` | 4 | `[u8; 4]` | `magic` | ASCII `"WLPK"` (`0x57 0x4C 0x50 0x4B`) |
 | `4` | 2 | `u16` | `formatVersion` | Currently `1` |
-| `6` | 2 | `u16` | `flags` | Reserved flags (`0`) |
+| `6` | 2 | `u16` | `flags` | Bit 0: `hasBaseIndex` (`1` when Base Index section present) |
 | `8` | 4 | `[u8; 4]` | `appId` | Optional 4 ASCII bytes (`0x00000000` if unset) |
-| `12` | 4 | `u32` | `reserved0` | Reserved (`0`) |
+| `12` | 4 | `u32` | `indexCrc32` | CRC32-C of Base Index bytes (`0` when `hasBaseIndex == 0`) |
 | `16` | 8 | `u64` | `generation` | Compaction generation (`>= 1`) |
 | `24` | 8 | `u64` | `tocOffset` | Start offset of Base TOC (`>= 64`, 8B aligned) |
 | `32` | 4 | `u32` | `tocLength` | Byte length of Base TOC (`0` if empty) |
 | `36` | 4 | `u32` | `tocCrc32` | CRC32-C of Base TOC bytes (`0` if `tocLength == 0`) |
-| `40` | 8 | `u64` | `walStartOffset` | Equal to `tocOffset + tocLength` |
+| `40` | 8 | `u64` | `walStartOffset` | Equal to `tocOffset + tocLength + baseIndexLength` |
 | `48` | 8 | `u64` | `baseSeq` | Highest transaction `seq` baked into snapshot |
 | `56` | 4 | `u32` | `entryCount` | Number of chunk entries in Base TOC |
 | `60` | 4 | `u32` | `superblockCrc32` | CRC32-C over bytes `0..60` |
@@ -69,6 +71,20 @@ Encodes `entryCount` `ChunkMeta` records sequentially:
 | `u32` | `contentHashLo` | Lower 32 bits of `ContentHash` (CRC32-C of raw bytes) |
 | `u32` | `contentHashHi` | Upper 32 bits of `ContentHash` (seeded XXH32 of raw bytes) |
 
+`compact()` always writes Base TOC records sorted in ascending UTF-16/lexicographic `key` order.
+
+---
+
+## 4.1 Optional Base Index (`tocOffset + tocLength .. walStartOffset`)
+
+Present when `Superblock.flags & 0x01 != 0`. Protected end-to-end by `Superblock.indexCrc32`:
+- `intIndexCount (VarUint)` + sorted integer indexes:
+  `name (VarString)`, `count (VarUint)`, followed by `count` pairs sorted by `(value, chunkOrdinal)`: `(value: i64 LE, chunkOrdinal: u32 LE)`
+- `stringIndexCount (VarUint)` + sorted string indexes:
+  `name (VarString)`, `count (VarUint)`, followed by `count` pairs sorted by `(value, chunkOrdinal)`: `(value: VarString, chunkOrdinal: u32 LE)`
+
+`chunkOrdinal` references the 0-based index in the Base TOC, avoiding duplicate chunk key storage and enabling zero-sort binary search on cold open.
+
 ---
 
 ## 5. Append-Only WAL `CommitFrame`
@@ -81,7 +97,7 @@ Each atomic transaction appends one `CommitFrame`:
 | --- | --- | --- | --- | --- |
 | `0` | 4 | `[u8; 4]` | `syncMagic` | ASCII `"PWAL"` (`0x50 0x57 0x41 0x4C`) |
 | `4` | 1 | `u8` | `frameType` | `1` = `txBatch` |
-| `5` | 1 | `u8` | `flags` | Bit 0: `hasOps`, Bit 1: `hasPuts`, Bit 2: `hasDeletes` |
+| `5` | 1 | `u8` | `flags` | Bit 0: `hasOps`, Bit 1: `hasPuts`, Bit 2: `hasDeletes`, Bit 3: `hasIndexes` |
 | `6` | 2 | `u16` | `itemCount` | Total ops+puts+deletes (clamped to `65535`) |
 | `8` | 8 | `u64` | `seq` | Strictly monotonic sequence (`prevSeq + 1`) |
 | `16` | 4 | `u32` | `payloadLen` | Byte length of Payload (`>= 4`) |
@@ -99,6 +115,11 @@ Each atomic transaction appends one `CommitFrame`:
     storedLen (u32), rawLen (u32), payloadCrc32 (u32),
     contentHashLo (u32), contentHashHi (u32), dataRelOffset (u32)
   deleteCount (VarUint) + deleteCount keys (VarString)
+  if (flags & hasIndexes):
+    indexedPutCount (VarUint) + indexedPutCount entries:
+      putOrdinal (VarUint),
+      intCount (VarUint) + [name (VarString), value (i64 LE)],
+      strCount (VarUint) + [name (VarString), value (VarString)]
 [Inline Data Section]
   op[0..N] stored bytes followed by put[0..M] stored bytes at exact `dataRelOffset`s
 ```
@@ -134,6 +155,7 @@ Decoders and writers validate untrusted or malformed inputs against configurable
 | `maxChunkRawBytes` | `256 MiB` (`268,435,456`) | `CommitBuilder`, `CompactBuilder`, `appendOp`, TOC/WAL decode, reads |
 | `maxKeyLength` | `4,096` UTF-16 units | `readBoundedVarString`, `CommitBuilder`, `CompactBuilder` |
 | `maxIndexHeaderBytes` | `16 MiB` (`16,777,216`) | WAL frame metadata `indexLen` bounds check |
+| `maxBaseIndexBytes` | `64 MiB` (`67,108,864`) | Base Index decode, open, `sync()`, `verifyIntegrity()` |
 
 Additional structural checks during `decodeToc`:
 - Duplicate chunk keys inside a single Base TOC are rejected with `WalPackCorruptException`.

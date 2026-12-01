@@ -43,7 +43,10 @@ During multi-item transaction serialization (`buildCommitFrameSegments`):
    - `IoMode.hybrid` (default) executes small/medium reads and writes (`<= 256 KiB`) plus synchronous descriptor opens/closes on the calling isolate to avoid Dart VM I/O thread-pool roundtrips while delegating large transfers and `flush()` cleanly (or opt into `IoMode.sync` / `IoMode.async`).
    - Small adjacent write segments (`<= 4 KiB`) coalesce into a staging buffer while large payloads write directly from their source view.
    - `FastCopyStorageBackend.copyRangeTo` streams unchanged chunks during compaction through a reusable 512 KiB pass-through buffer.
-   - Optional `readCacheBytes` adds an LRU read cache (unmodifiable views invalidated on writes, `sync()`, and `compact()`), and `readChunks(keys)` fetches batches sorted by offset under one shared lock.
+   - Optional `readCacheBytes` adds an LRU read cache (unmodifiable views invalidated on writes, `sync()`, and `compact()`), and `readChunks(keys)` fetches batches sorted by offset and coalesced into contiguous spans (`<= 4 KiB` gap / `<= 256 KiB` span) under one shared lock.
+5. **Sorted Key Binary Search & Native Secondary Indexes (`SortedKeyIndex` + `SecondaryIndexStore`):**
+   - `compact()` emits Base TOC entries sorted by primary key alongside a compact, ordinal-keyed, pre-sorted Base Index section (`int` and UTF-8 `String` indexes, protected by `Superblock.indexCrc32`).
+   - Live WAL commits attach per-put index deltas in frame metadata (with zero overhead when unused) and update an in-memory sorted-base + pending-overlay LSM index, enabling $O(\log N + K)$ `keysWithPrefix`, `keysInRange`, `queryIntIndex`, `queryStringIndex`, `readPrefix`, `readRange`, `readIntIndex`, and `readStringIndex`.
 
 ### 3. Multi-Process Coordination (`AsyncMutex` + `GenerationAwareLockStrategy`)
 Sharing a single `.wpk` file across independent OS processes (e.g. GUI Editor + CLI + MCP agent) requires surviving `rename()` inode swaps during compaction:

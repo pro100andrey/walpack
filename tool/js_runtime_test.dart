@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:walpack/src/format/safe_uint64.dart';
 import 'package:walpack/walpack.dart';
 
 void _expect(bool condition, String message) {
@@ -44,6 +45,21 @@ Future<void> main() async {
         crc32c(combineAll),
     'crc32cCombine JS parity',
   );
+  final signedWriter = BinaryWriter();
+  const signedSamples = [
+    -9007199254740991,
+    -4294967296,
+    -1,
+    0,
+    9007199254740991,
+  ];
+  for (final v in signedSamples) {
+    writeSafeInt64(signedWriter, v);
+  }
+  final signedReader = BinaryReader(signedWriter.takeBytes());
+  for (final expected in signedSamples) {
+    _expect(readSafeInt64(signedReader) == expected, 'safeInt64 JS $expected');
+  }
 
   // 2. LZ4 roundtrip (empty, RLE, structured 64 KiB, random) in JS
   final lz4 = Lz4BlockCodec();
@@ -83,12 +99,17 @@ Future<void> main() async {
 
   await pack.commit((tx) {
     tx
-      ..putChunkWith('node/root', (w) {
-        w
-          ..writeVarString('RootFrame')
-          ..writeVarUint(9007199254740991) // 2^53 - 1 JS safe integer
-          ..writeFloat64(123.75);
-      })
+      ..putChunkWith(
+        'node/root',
+        (w) {
+          w
+            ..writeVarString('RootFrame')
+            ..writeVarUint(9007199254740991) // 2^53 - 1 JS safe integer
+            ..writeFloat64(123.75);
+        },
+        intIndexes: const {'score': -42, 'cat': 7},
+        stringIndexes: const {'tag': 'js/root'},
+      )
       ..putChunk('page/repeated', structured, codecId: codecIdLz4)
       ..appendOp(opType: 1, payload: Uint8List.fromList([7, 8, 9]));
   });
@@ -130,6 +151,18 @@ Future<void> main() async {
     'missing',
   ]);
   _expect(batch.length == 2, 'readChunks batch count');
+  _expect(
+    pack.keysWithPrefix('node/').length == 1,
+    'keysWithPrefix in JS',
+  );
+  _expect(
+    pack.queryIntIndex('score', min: -100, max: 0).single == 'node/root',
+    'queryIntIndex in JS',
+  );
+  _expect(
+    pack.queryStringIndex('tag', prefix: 'js/').single == 'node/root',
+    'queryStringIndex in JS',
+  );
 
   final ops = await pack.readOps();
   _expect(ops.length == 1 && ops.single.opType == 2, 'retained op');

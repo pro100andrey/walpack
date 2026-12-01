@@ -140,6 +140,7 @@ Future<WalScanResult> scanWalTail({
         metaBytes: Uint8List.sublistView(bodyAndTrailer, 4, 4 + indexLen),
         payloadStartInFile: payloadStart,
         payloadLen: payloadLen,
+        frameFlags: header.flags,
         limits: limits,
       );
     } else {
@@ -173,6 +174,7 @@ Future<WalScanResult> scanWalTail({
         metaBytes: metaBytes,
         payloadStartInFile: payloadStart,
         payloadLen: payloadLen,
+        frameFlags: header.flags,
         limits: limits,
       );
       if (meta == null) {
@@ -220,6 +222,7 @@ Future<WalScanResult> scanWalTail({
         ops: meta.ops,
         putChunks: meta.putChunks,
         deletedKeys: meta.deletedKeys,
+        putIndexes: meta.putIndexes,
       ),
     );
     cursor += frameLen;
