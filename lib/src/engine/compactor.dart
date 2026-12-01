@@ -79,7 +79,11 @@ Future<CompactionOutput> compactContainer({
       writerPool: writerPool,
       limits: options.limits,
     );
-    rewrite(compactBuilder);
+    try {
+      runSyncBuilderCallback(rewrite, compactBuilder, 'rewrite');
+    } finally {
+      compactBuilder.seal();
+    }
   }
 
   final overrides =
@@ -207,7 +211,10 @@ Future<CompactionOutput> compactContainer({
       cursor = tocOffset;
     }
 
-    final tocWriter = writerPool.acquireInstance(snapshotMetas.length * 48);
+    // `acquireInstance` rejects a zero size (empty snapshot after deletes).
+    final tocWriter = writerPool.acquireInstance(
+      snapshotMetas.length * 48 + 64,
+    );
     final Uint8List tocBytes;
     try {
       tocBytes = encodeToc(snapshotMetas, writer: tocWriter);
@@ -240,7 +247,9 @@ Future<CompactionOutput> compactContainer({
       }
       final exported = nextIndexes.exportForCompaction(keyToOrdinal);
       if (exported.intIndexes.isNotEmpty || exported.stringIndexes.isNotEmpty) {
-        final idxWriter = writerPool.acquireInstance(sortedKeys.length * 16);
+        final idxWriter = writerPool.acquireInstance(
+          sortedKeys.length * 16 + 64,
+        );
         try {
           indexBytes = encodeBaseIndex(
             intIndexes: exported.intIndexes,
@@ -269,6 +278,7 @@ Future<CompactionOutput> compactContainer({
         puts: const [],
         deletes: const [],
         writerPool: writerPool,
+        limits: options.limits,
       );
       await temp.writeSegmentsAt(walCursor, encoded.segments);
       walCursor += encoded.totalBytes;

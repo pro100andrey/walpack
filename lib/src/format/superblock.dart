@@ -73,8 +73,8 @@ final class Superblock {
   /// CRC32-C checksum of the Base TOC bytes (`0` when [tocLength] is `0`).
   final int tocCrc32;
 
-  /// Byte offset where the Append-Only WAL tail starts
-  /// (`tocOffset + tocLength`).
+  /// Byte offset where the Append-Only WAL tail starts (`tocOffset +
+  /// tocLength`, plus the Base Index length when present).
   final int walStartOffset;
 
   /// Highest operation sequence number compacted into this snapshot.
@@ -83,6 +83,10 @@ final class Superblock {
   /// Number of chunk entries stored in the Base TOC.
   final int entryCount;
 }
+
+/// Largest byte offset accepted in a superblock (`2^53 - 1`, the JS safe
+/// integer bound shared by every platform).
+const _maxFileOffset = 9007199254740991;
 
 /// Validates [appId] (either `null` or a 4-character printable ASCII string)
 /// and returns its 4-byte representation (`[0, 0, 0, 0]` for `null`).
@@ -207,15 +211,32 @@ Superblock decodeSuperblock(Uint8List bytes) {
     );
   }
 
+  if ((flags & ~superblockFlagsKnownMask) != 0) {
+    throw WalPackCorruptException(
+      'Unknown superblock flags: 0x${flags.toRadixString(16)}',
+    );
+  }
   if (generation < 1) {
     throw WalPackCorruptException(
       'Invalid superblock generation: $generation',
     );
   }
-  if (tocOffset < superblockSize || (tocOffset & 7) != 0) {
+  // Offsets beyond 2^53 are impossible for real files and would overflow
+  // `tocOffset + tocLength` arithmetic (values >= 2^63 read as negative).
+  if (tocOffset < superblockSize ||
+      tocOffset > _maxFileOffset ||
+      (tocOffset & 7) != 0) {
     throw WalPackCorruptException(
       'Invalid superblock tocOffset: $tocOffset',
     );
+  }
+  if (walStartOffset < superblockSize || walStartOffset > _maxFileOffset) {
+    throw WalPackCorruptException(
+      'Invalid superblock walStartOffset: $walStartOffset',
+    );
+  }
+  if (baseSeq < 0) {
+    throw WalPackCorruptException('Invalid superblock baseSeq: $baseSeq');
   }
   final hasBaseIndex = (flags & superblockFlagHasBaseIndex) != 0;
   final expectedIndexOffset = tocOffset + tocLength;
@@ -230,6 +251,17 @@ Superblock decodeSuperblock(Uint8List bytes) {
     throw WalPackCorruptException(
       'Superblock walStartOffset ($walStartOffset) must exceed '
       'tocOffset ($tocOffset) + tocLength ($tocLength) when Base Index present',
+    );
+  }
+
+  if (entryCount == 0 && (tocLength != 0 || hasBaseIndex)) {
+    throw const WalPackCorruptException(
+      'Non-zero tocLength or Base Index for empty entryCount',
+    );
+  }
+  if (entryCount > 0 && tocLength == 0) {
+    throw WalPackCorruptException(
+      'Zero tocLength for non-empty entryCount ($entryCount)',
     );
   }
 

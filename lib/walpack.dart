@@ -25,7 +25,7 @@ export 'src/backend/memory_backend.dart';
 export 'src/backend/storage_backend.dart';
 export 'src/codec/chunk_codec.dart';
 export 'src/codec/lz4_block_codec.dart';
-export 'src/engine/commit_builder.dart';
+export 'src/engine/commit_builder.dart' hide runSyncBuilderCallback;
 export 'src/engine/options.dart';
 export 'src/engine/results.dart';
 export 'src/engine/walpack.dart';

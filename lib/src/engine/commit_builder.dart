@@ -1,5 +1,6 @@
 import 'dart:typed_data';
 
+import 'package:meta/meta.dart';
 import 'package:pro_binary/pro_binary.dart';
 
 import '../codec/chunk_codec.dart';
@@ -9,6 +10,27 @@ import '../format/secondary_index.dart';
 import '../format/wal_frame.dart';
 import '../integrity/content_hash.dart';
 import '../integrity/crc32c.dart';
+
+/// Runs a builder [callback] that must complete synchronously.
+///
+/// Throws [ArgumentError] if it returned a `Future` (an `async` closure):
+/// builder calls made after its first `await` would otherwise be lost.
+@internal
+void runSyncBuilderCallback<B>(
+  void Function(B builder) callback,
+  B builder,
+  String name,
+) {
+  final result = callback(builder) as Object?;
+  if (result is Future<Object?>) {
+    result.ignore();
+    throw ArgumentError.value(
+      callback,
+      name,
+      'must be synchronous; async callbacks are not supported',
+    );
+  }
+}
 
 void _validateKeyAndSize({
   required String key,
@@ -167,6 +189,23 @@ final class CommitBuilder {
   final Map<String, PendingChunkPut> _puts = {};
   final Set<String> _deletes = {};
   final List<PendingOpWrite> _ops = [];
+  var _sealed = false;
+
+  /// Freezes this builder once the transaction callback has returned.
+  ///
+  /// Any later mutation (for example from an `async` callback continuing
+  /// after an `await`) throws [StateError] instead of being silently dropped.
+  @internal
+  void seal() => _sealed = true;
+
+  void _ensureMutable() {
+    if (_sealed) {
+      throw StateError(
+        'CommitBuilder used after the commit callback returned; '
+        'commit callbacks must be synchronous',
+      );
+    }
+  }
 
   /// Returns `true` if no puts, deletes, or ops have been queued yet.
   bool get isEmpty => _puts.isEmpty && _deletes.isEmpty && _ops.isEmpty;
@@ -207,6 +246,7 @@ final class CommitBuilder {
     Map<String, int>? intIndexes,
     Map<String, String>? stringIndexes,
   }) {
+    _ensureMutable();
     final entry = _encodeChunkPut(
       key: key,
       data: data,
@@ -285,6 +325,7 @@ final class CommitBuilder {
 
   /// Marks chunk [key] for deletion in this transaction.
   void deleteChunk(String key) {
+    _ensureMutable();
     if (key.isEmpty || key.length > _limits.maxKeyLength) {
       throw ArgumentError.value(
         key,
@@ -303,6 +344,7 @@ final class CommitBuilder {
     int flags = 0,
     int codecId = codecIdNone,
   }) {
+    _ensureMutable();
     RangeError.checkValueInInterval(opType, 0, 65535, 'opType');
     RangeError.checkValueInInterval(flags, 0, 255, 'flags');
     if (payload.length > _limits.maxChunkRawBytes) {
@@ -384,6 +426,20 @@ final class CompactBuilder {
 
   final _overrides = <String, PendingChunkPut>{};
   final Set<String> _deletes = {};
+  var _sealed = false;
+
+  /// Freezes this builder once the rewrite callback has returned.
+  @internal
+  void seal() => _sealed = true;
+
+  void _ensureMutable() {
+    if (_sealed) {
+      throw StateError(
+        'CompactBuilder used after the rewrite callback returned; '
+        'rewrite callbacks must be synchronous',
+      );
+    }
+  }
 
   /// Overrides or inserts chunk keys in the compacted snapshot.
   Map<String, PendingChunkPut> get overrides => _overrides;
@@ -401,6 +457,7 @@ final class CompactBuilder {
     Map<String, int>? intIndexes,
     Map<String, String>? stringIndexes,
   }) {
+    _ensureMutable();
     final entry = _encodeChunkPut(
       key: key,
       data: data,
@@ -449,6 +506,7 @@ final class CompactBuilder {
 
   /// Removes chunk [key] from the compacted snapshot.
   void deleteChunk(String key) {
+    _ensureMutable();
     if (key.isEmpty || key.length > _limits.maxKeyLength) {
       throw ArgumentError.value(
         key,

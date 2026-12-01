@@ -5,21 +5,56 @@ import 'storage_backend.dart';
 /// Fast, pure-Dart in-memory [StorageBackend] backed by a growable [Uint8List].
 ///
 /// Works identically across Native VM, WASM, and Web targets.
+///
+/// With `trackDurability: true` it also models a volatile OS page cache: only
+/// state captured by [flush] (or an [atomicReplace]) survives
+/// [simulateCrash], so tests can detect missing or misordered flushes.
 final class MemoryStorageBackend implements FastCopyStorageBackend {
   /// Creates an empty [MemoryStorageBackend] with [initialCapacity].
-  MemoryStorageBackend({int initialCapacity = 4096})
-    : _buffer = Uint8List(initialCapacity < 64 ? 64 : initialCapacity),
-      _length = 0;
+  MemoryStorageBackend({
+    int initialCapacity = 4096,
+    this.trackDurability = false,
+  }) : _buffer = Uint8List(initialCapacity < 64 ? 64 : initialCapacity),
+       _length = 0,
+       _durable = trackDurability ? Uint8List(0) : null;
 
   /// Creates a [MemoryStorageBackend] initialized with a copy of [bytes].
-  MemoryStorageBackend.fromBytes(Uint8List bytes)
-    : _buffer = Uint8List(bytes.length < 64 ? 64 : bytes.length)
-        ..setRange(0, bytes.length, bytes),
-      _length = bytes.length;
+  MemoryStorageBackend.fromBytes(
+    Uint8List bytes, {
+    this.trackDurability = false,
+  }) : _buffer = Uint8List(bytes.length < 64 ? 64 : bytes.length)
+         ..setRange(0, bytes.length, bytes),
+       _length = bytes.length,
+       _durable = trackDurability ? Uint8List.fromList(bytes) : null;
+
+  /// Whether unflushed writes are discarded by [simulateCrash].
+  final bool trackDurability;
 
   Uint8List _buffer;
   int _length;
+  Uint8List? _durable;
   var _closed = false;
+
+  /// Simulates power loss: discards every write not yet made durable by
+  /// [flush] or [atomicReplace], and reopens the backend.
+  ///
+  /// Requires `trackDurability: true`.
+  void simulateCrash() {
+    final durable = _durable;
+    if (durable == null) {
+      throw StateError('simulateCrash requires trackDurability: true');
+    }
+    _buffer = Uint8List(durable.length < 64 ? 64 : durable.length)
+      ..setRange(0, durable.length, durable);
+    _length = durable.length;
+    _closed = false;
+  }
+
+  void _captureDurable() {
+    if (trackDurability) {
+      _durable = _buffer.sublist(0, _length);
+    }
+  }
 
   /// Returns an exact-length copy of the current container bytes.
   Uint8List toBytes() => _buffer.sublist(0, _length);
@@ -78,6 +113,10 @@ final class MemoryStorageBackend implements FastCopyStorageBackend {
     for (final seg in segments) {
       totalBytes += seg.length;
     }
+    if (totalBytes == 0) {
+      // Matches file semantics: an empty write never extends the container.
+      return;
+    }
 
     final end = offset + totalBytes;
     _ensureCapacity(end);
@@ -115,6 +154,7 @@ final class MemoryStorageBackend implements FastCopyStorageBackend {
   @override
   Future<void> flush() async {
     _ensureOpen();
+    _captureDurable();
   }
 
   @override
@@ -126,6 +166,8 @@ final class MemoryStorageBackend implements FastCopyStorageBackend {
     await buildTemp(temp);
     _buffer = temp._buffer;
     _length = temp._length;
+    // Mirrors flush + rename + directory fsync of the file backend.
+    _captureDurable();
   }
 
   @override
@@ -201,6 +243,16 @@ final class FaultInjectionBackend implements StorageBackend {
   /// If `true`, throws immediately on [flush].
   var failOnFlush = false;
 
+  /// If `true`, throws on the next [truncate] without truncating.
+  var failOnTruncate = false;
+
+  /// If `true`, throws on the next [readAt].
+  var failOnNextRead = false;
+
+  /// If `true`, fails inside [atomicReplace] right after the swap completed
+  /// (simulating an error after `rename()`, e.g. while reopening).
+  var failAfterAtomicSwap = false;
+
   /// Total [writeSegmentsAt] calls forwarded so far.
   var writeCallCount = 0;
 
@@ -208,8 +260,15 @@ final class FaultInjectionBackend implements StorageBackend {
   Future<int> length() => inner.length();
 
   @override
-  Future<Uint8List> readAt(int offset, int length) =>
-      inner.readAt(offset, length);
+  Future<Uint8List> readAt(int offset, int length) {
+    if (failOnNextRead) {
+      failOnNextRead = false;
+      return Future<Uint8List>.error(
+        const InjectedFaultException('Simulated read failure'),
+      );
+    }
+    return inner.readAt(offset, length);
+  }
 
   @override
   Future<void> writeSegmentsAt(int offset, List<Uint8List> segments) async {
@@ -246,7 +305,15 @@ final class FaultInjectionBackend implements StorageBackend {
   }
 
   @override
-  Future<void> truncate(int newLength) => inner.truncate(newLength);
+  Future<void> truncate(int newLength) {
+    if (failOnTruncate) {
+      failOnTruncate = false;
+      return Future<void>.error(
+        const InjectedFaultException('Simulated truncate failure'),
+      );
+    }
+    return inner.truncate(newLength);
+  }
 
   @override
   Future<void> flush() async {
@@ -260,15 +327,23 @@ final class FaultInjectionBackend implements StorageBackend {
   @override
   Future<void> atomicReplace(
     Future<void> Function(StorageBackend temp) buildTemp,
-  ) => inner.atomicReplace((temp) async {
-    await buildTemp(temp);
-    if (failBeforeAtomicSwap) {
-      failBeforeAtomicSwap = false;
+  ) async {
+    await inner.atomicReplace((temp) async {
+      await buildTemp(temp);
+      if (failBeforeAtomicSwap) {
+        failBeforeAtomicSwap = false;
+        throw const InjectedFaultException(
+          'Simulated crash before atomic compaction swap',
+        );
+      }
+    });
+    if (failAfterAtomicSwap) {
+      failAfterAtomicSwap = false;
       throw const InjectedFaultException(
-        'Simulated crash before atomic compaction swap',
+        'Simulated failure after atomic compaction swap',
       );
     }
-  });
+  }
 
   @override
   Future<void> reopen() => inner.reopen();

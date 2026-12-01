@@ -1,6 +1,6 @@
 # Getting Started with `walpack`
 
-`walpack` is a pure-Dart, single-file binary container library built on [`pro_binary`](https://pub.dev/packages/pro_binary). It combines an immutable chunked snapshot with an append-only CRC32-C Write-Ahead Log (WAL) so applications get instant cold opens, lazy chunk loading, $O(1)$ saves, binary-search primary/secondary indexes, and multi-process synchronization with zero native C/FFI dependencies.
+`walpack` is a pure-Dart, single-file binary container library built on [`pro_binary`](https://pub.dev/packages/pro_binary). It combines an immutable chunked snapshot with an append-only CRC32-C Write-Ahead Log (WAL) so applications get instant cold opens, lazy chunk loading, $O(1)$ saves, binary-search primary/secondary indexes, and multi-process synchronization with no bundled native libraries.
 
 ---
 
@@ -10,7 +10,7 @@ Add `walpack` to your `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  walpack: ^0.1.0
+  walpack: ^0.2.0
 ```
 
 Import the core cross-platform library everywhere (VM, Flutter, CLI, Web, WASM):
@@ -159,7 +159,7 @@ switch (result) {
 }
 ```
 
-See [`doc/architecture.md`](architecture.md#3-multi-process-coordination-asyncmutex--generationawarelockstrategy) for `TempDirLockStrategy` vs `AdjacentLockStrategy` and POSIX `fcntl` / Windows handle guidelines.
+See [`doc/architecture.md`](architecture.md#3-multi-process-coordination-asyncmutex--generationawarelockstrategy) for the default `AdjacentLockStrategy` vs opt-in `TempDirLockStrategy` and POSIX `fcntl` / Windows handle guidelines.
 
 ---
 
@@ -192,6 +192,8 @@ final stats = await autoPack.compact(
 ## 7. Verification, Crash Recovery & Testing
 
 - **Torn Tail Recovery:** By default (`autoRecoverTornTail: true`), partial or interrupted frames at EOF are automatically truncated back to the last CRC32-C verified frame on writable `openFile()`/`open()`.
+- **Mid-WAL Corruption:** Damage that is followed by intact frames is never truncated: writable opens throw `WalPackCorruptException`; open with `readOnly: true` to read the intact prefix (`pack.walCorruption` describes the damage).
+- **Transaction rules:** `commit()` callbacks must be synchronous (async callbacks throw `ArgumentError`), oversized transactions are rejected before writing, and payload buffers must not be mutated until the returned future completes. A failing automatic compaction never fails the durable commit; check `CommitCommitted.autoCompactionError`.
 - **Full Audit:** Call `await pack.verifyIntegrity()` to scan the Superblock, Base TOC, Base Index, every live chunk CRC32-C, and every WAL frame payload checksum.
 - **Typed Errors:** All format, I/O lock, version, app ID, state, and codec errors inherit from `sealed class WalPackException`.
-- **Deterministic Fault Testing:** Wrap any `StorageBackend` in `FaultInjectionBackend` to inject torn writes, flush failures, or pre-swap compaction crashes in unit tests (`example/custom_backend_example.dart`).
+- **Deterministic Fault Testing:** Wrap any `StorageBackend` in `FaultInjectionBackend` to inject torn writes, flush/truncate/read failures, or compaction crashes before or after the swap in unit tests (`example/custom_backend_example.dart`). Use `MemoryStorageBackend(trackDurability: true)` plus `simulateCrash()` to drop everything not made durable by `flush()`.

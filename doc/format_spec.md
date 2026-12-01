@@ -32,7 +32,7 @@ Offset 0
 | --- | --- | --- | --- | --- |
 | `0` | 4 | `[u8; 4]` | `magic` | ASCII `"WLPK"` (`0x57 0x4C 0x50 0x4B`) |
 | `4` | 2 | `u16` | `formatVersion` | Currently `1` |
-| `6` | 2 | `u16` | `flags` | Bit 0: `hasBaseIndex` (`1` when Base Index section is present) |
+| `6` | 2 | `u16` | `flags` | Bit 0: `hasBaseIndex` (`1` when Base Index section is present). Other bits are reserved, MUST be `0`, and are rejected on open. |
 | `8` | 4 | `[u8; 4]` | `appId` | Optional 4 printable ASCII bytes (`0x00000000` if unset) |
 | `12` | 4 | `u32` | `indexCrc32` | CRC32-C of Base Index bytes (`0` when `hasBaseIndex == 0`) |
 | `16` | 8 | `u64` | `generation` | Compaction generation (`>= 1`) |
@@ -99,7 +99,7 @@ Each atomic transaction appends one `CommitFrame`:
 | --- | --- | --- | --- | --- |
 | `0` | 4 | `[u8; 4]` | `syncMagic` | ASCII `"PWAL"` (`0x50 0x57 0x41 0x4C`) |
 | `4` | 1 | `u8` | `frameType` | `1` = `txBatch` |
-| `5` | 1 | `u8` | `flags` | Bit 0: `hasOps`, Bit 1: `hasPuts`, Bit 2: `hasDeletes`, Bit 3: `hasIndexes` |
+| `5` | 1 | `u8` | `flags` | Bit 0: `hasOps`, Bit 1: `hasPuts`, Bit 2: `hasDeletes`, Bit 3: `hasIndexes`. Bits 4-7 are reserved and MUST be `0`. |
 | `6` | 2 | `u16` | `itemCount` | Total ops + puts + deletes (clamped to `65535`) |
 | `8` | 8 | `u64` | `seq` | Strictly monotonic sequence (`prevSeq + 1`) |
 | `16` | 4 | `u32` | `payloadLen` | Byte length of Payload (`>= 4`) |
@@ -140,7 +140,10 @@ Each atomic transaction appends one `CommitFrame`:
 ## 6. Integrity & Defensive Limits (`WalPackLimits`)
 
 - **CRC32-C:** Castagnoli polynomial (`0x82F63B78`, initial `0xFFFFFFFF`, final XOR `0xFFFFFFFF`).
-- **Torn Tail Healing:** If EOF occurs mid-frame or `headerCrc32`, `commitMagic`, `payloadCrc32`, metadata bounds, or `seq == prevSeq + 1` fails on the trailing frame, scanning stops at `validEndOffset` and writable opens truncate cleanly back to `validEndOffset`.
+- **Torn Tail Healing:** If EOF occurs mid-frame, or `headerCrc32`, `commitMagic`, or `payloadCrc32` fails on the trailing frame and **no intact frame follows it**, scanning stops at `validEndOffset` and writable opens truncate cleanly back to `validEndOffset`.
+- **Mid-WAL Corruption:** A failing frame followed by an intact frame (magic + valid `headerCrc32` + plausible later `seq`), an intact header with an unexpected `seq`, unknown `frameType`/flag bits, a CRC-valid frame whose metadata cannot be decoded, or a frame above the reader's limits is corruption, not a torn tail. Readers MUST NOT truncate or overwrite past `validEndOffset` in that case; writable opens fail and read-only opens may expose the intact prefix.
+- **Header validation order:** Readers verify `headerCrc32` before interpreting any header field, so garbage bytes are always classified as a damaged header.
+- **Writer limits:** Writers MUST NOT emit a frame whose `payloadLen` exceeds `maxFramePayloadBytes` (and `0xFFFFFFFF`) or whose `indexLen` exceeds `maxIndexHeaderBytes`.
 - **`WalPackLimits.standard()` defaults:**
 
 | Limit Field | Default | Enforced Where |

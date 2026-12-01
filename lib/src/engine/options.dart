@@ -114,7 +114,7 @@ final class WalPackOptions {
   /// `CodecRegistry.standard()`).
   final CodecRegistry? codecs;
 
-  /// Concurrency lock strategy (`null` defaults to `TempDirLockStrategy` for
+  /// Concurrency lock strategy (`null` defaults to `AdjacentLockStrategy` for
   /// `openFile` and `NoLockStrategy` for custom backends).
   final LockStrategy? lockStrategy;
 

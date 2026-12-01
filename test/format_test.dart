@@ -52,7 +52,7 @@ void main() {
     test('roundtrips 64-byte header and detects corruption/mismatch', () {
       const sb = Superblock(
         formatVersion: walPackFormatVersion,
-        flags: 6,
+        flags: 0,
         appId: 'PICO',
         generation: 12,
         tocOffset: 4096,

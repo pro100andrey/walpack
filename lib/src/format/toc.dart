@@ -181,7 +181,8 @@ List<ChunkMeta> decodeToc(
       if (expectedTocOffset != null &&
           (offset < superblockSize ||
               storedLength > expectedTocOffset ||
-              offset + storedLength > expectedTocOffset)) {
+              // Subtraction form cannot overflow for offsets near 2^63.
+              offset > expectedTocOffset - storedLength)) {
         throw WalPackCorruptException(
           'TOC chunk "$key" range [$offset, ${offset + storedLength}) '
           'escapes snapshot bounds [$superblockSize, $expectedTocOffset)',

@@ -1,7 +1,7 @@
 # walpack
 
 **Crash-safe, single-file binary container library for Dart.**
-Pure Dart · Zero Native/FFI · VM, AOT, Flutter, Web & WASM
+Pure Dart · No bundled native libraries · VM, AOT, Flutter, Web & WASM
 
 Built on [`pro_binary`](https://pub.dev/packages/pro_binary), `walpack` pairs an immutable chunked Base Snapshot (`WLPK` v1) with an append-only CRC32-C Write-Ahead Log (WAL) for sub-millisecond cold opens, lazy chunk reads, $O(1)$ saves, binary-search indexes, and multi-process live synchronization.
 
@@ -9,7 +9,7 @@ Built on [`pro_binary`](https://pub.dev/packages/pro_binary), `walpack` pairs an
 
 ## Why `walpack`?
 
-- **One Clean File on Disk:** Base Snapshot, sorted Base TOC + Base Index, and append-only WAL live inside a single portable `.wpk` file.
+- **One Portable Data File:** Base Snapshot, sorted Base TOC + Base Index, and append-only WAL live inside a single portable `.wpk` file (multi-process coordination adds a tiny `<file>.lock` beside it by default; see `TempDirLockStrategy` to keep the directory single-file).
 - **Instant Lazy Opens & Coalesced Reads:** Cold open skips large blobs until requested; `readChunks()` and index queries coalesce nearby reads into contiguous transfers, backed by an optional `readCacheBytes` LRU cache.
 - **$O(1)$ Crash-Safe Saves:** Commits append one scatter-gather CRC32-C-sealed frame (`crc32cCombine` + automatic rollback on partial writes + Copy-on-Write `compact()` via OS `rename()`).
 - **Native Sorted & Secondary Indexes:** Built-in $O(\log N + K)$ `keysWithPrefix()`, `keysInRange()`, `queryIntIndex()`, and `queryStringIndex()` kept live across compacted snapshots and WAL deltas.
@@ -22,7 +22,7 @@ Built on [`pro_binary`](https://pub.dev/packages/pro_binary), `walpack` pairs an
 
 ```yaml
 dependencies:
-  walpack: ^0.1.0
+  walpack: ^0.2.0
 ```
 
 ---

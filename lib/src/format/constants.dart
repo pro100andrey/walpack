@@ -26,9 +26,19 @@ const int frameFlagHasDeletes = 1 << 2;
 /// updates for puts in this frame.
 const int frameFlagHasIndexes = 1 << 3;
 
+/// Bitmask of every frame flag understood by this format version.
+const int frameFlagsKnownMask =
+    frameFlagHasOps |
+    frameFlagHasPuts |
+    frameFlagHasDeletes |
+    frameFlagHasIndexes;
+
 /// Superblock flag indicating a Base Index section immediately follows the
 /// Base TOC (`tocOffset + tocLength .. walStartOffset`).
 const int superblockFlagHasBaseIndex = 1 << 0;
+
+/// Bitmask of every superblock flag understood by this format version.
+const int superblockFlagsKnownMask = superblockFlagHasBaseIndex;
 
 /// Default chunk kind for structured/typed domain data.
 const chunkKindData = 0;

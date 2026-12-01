@@ -16,6 +16,7 @@ final class CommitCommitted extends CommitResult {
     required this.seq,
     required this.frameBytes,
     required this.frame,
+    this.autoCompactionError,
   });
 
   /// Newly assigned monotonic transaction sequence number.
@@ -26,6 +27,12 @@ final class CommitCommitted extends CommitResult {
 
   /// Indexed frame metadata for the committed transaction.
   final WalFrame frame;
+
+  /// Error raised by the automatic compaction that ran after this commit, or
+  /// `null` if none ran or it succeeded.
+  ///
+  /// The commit itself is durable and applied regardless; do NOT retry it.
+  final Object? autoCompactionError;
 
   @override
   String toString() =>
