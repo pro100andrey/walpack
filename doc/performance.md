@@ -32,16 +32,16 @@ Measured with `dart compile exe` on the included benchmark suites (`performance/
 
 | Operation | Latency | Throughput / Notes |
 | --- | --- | --- |
-| **Cold open `50.0 MiB` disk pack** (50 × 1 MiB blobs + 10 WAL ops) | **`0.260 ms`** | Instant TOC + WAL index load |
-| **Lazy disk chunk read** (1 MiB, CRC32-C verified) | `2,282.4 µs` | `438.1 MiB/s` |
-| **In-memory 64 KiB LZ4 read** + CRC32-C verify | **`62.33 µs`** | Zero disk I/O |
-| **WAL 64B op append** (`MemoryStorageBackend`) | **`2.79 µs/op`** | ~358k tx/s |
-| **WAL 64B op append** (Disk, `flush: false`, `NoLockStrategy`) | **`5.88 µs/op`** | ~170k tx/s |
-| **WAL 64B op append** (Disk, `flush: false`, `TempDirLockStrategy`) | `24.36 µs/op` | ~41k tx/s |
-| **WAL 64B op append** (Disk, `flush: true` / `fsync`) | `117.2 µs/op` | Durable OS flush |
-| **Multi-handle `sync()`** (up-to-date check) | **`10.95 µs/op`** | Zero data reopen |
-| **Multi-handle `sync()`** (append + incremental tail sync) | `35.57 µs/op` | Incremental WAL seek |
-| **CoW `compact()`** (25 MiB pass-through stream + `fsync` + `rename`) | `89.48 ms` | `279.4 MiB/s` |
+| **Cold open `50.0 MiB` disk pack** (50 × 1 MiB blobs + 10 WAL ops) | **`0.171 ms`** | Instant TOC + WAL index load |
+| **Lazy disk chunk read** (1 MiB, CRC32-C verified) | **`1,103.0 µs`** | **`906.6 MiB/s`** |
+| **In-memory 64 KiB LZ4 read** + CRC32-C verify | **`13.23 µs`** | Zero disk I/O |
+| **WAL 64B op append** (`MemoryStorageBackend`) | **`2.06 µs/op`** | ~485k tx/s |
+| **WAL 64B op append** (Disk, `flush: false`, `NoLockStrategy`) | **`4.50 µs/op`** | ~222k tx/s |
+| **WAL 64B op append** (Disk, `flush: false`, `TempDirLockStrategy`) | `13.95 µs/op` | ~71.7k tx/s |
+| **WAL 64B op append** (Disk, `flush: true` / `fsync`) | `34.4 µs/op` | Durable OS flush |
+| **Multi-handle `sync()`** (up-to-date check) | **`7.08 µs/op`** | Zero data reopen |
+| **Multi-handle `sync()`** (append + incremental tail sync) | `22.49 µs/op` | Incremental WAL seek |
+| **CoW `compact()`** (25 MiB pass-through stream + `fsync` + `rename`) | **`32.02 ms`** | **`780.8 MiB/s`** |
 
 ---
 
@@ -77,11 +77,11 @@ dart compile exe performance/walpack_bench.dart -o /tmp/wpk_bench && /tmp/wpk_be
 
 ---
 
-## 4. Honest Workload Fit
+## 4. Architectural Characteristics & Memory Model
 
-| Workload | Why `walpack` Excels (or Trade-offs) |
+| Property | Behavior in `walpack` |
 | --- | --- |
-| **Document / project files, game saves, asset bundles (1 KB–100+ MB)** | Single clean file, sub-millisecond cold open, lazy blob loads, $O(1)$ incremental saves, fast CoW compaction. |
-| **Live local undo/sync history across processes** | First-class WAL delta ops (`appendOp`, `readOps(afterSeq: ...)`), generation-aware `sync()`, and OCC (`expectedSeq`). |
-| **Selective key-prefix / secondary-index queries (`keysWithPrefix`, `queryIntIndex`, `queryStringIndex`)** | In-memory sorted TOC + Base Index gives sub-microsecond key queries and fast coalesced reads; trade-off is loading the TOC/index metadata into RAM on open (unlike SQLite's lazy on-disk B-Tree pages when storing 100k+ tiny rows with rare queries). |
-| **Complex relational joins, SQL ad-hoc aggregations, multi-GB tabular datasets** | Use SQLite (`sqlite3`) or a dedicated relational/columnar engine. |
+| **Single-File Storage** | Base Snapshot, sorted Base TOC, Base Index, and append-only WAL reside inside one `.wpk` file. |
+| **Lazy Payload Loading** | Opening reads only the Superblock, TOC/Base Index, and WAL metadata; chunk/blob bytes stay on disk until `readChunk()` or `readChunks()`. |
+| **In-Memory Indexing** | Primary key TOC and secondary `int`/`String` index tables are held in RAM for $O(\log N + K)$ binary-search prefix/range queries without disk roundtrips. |
+| **WAL Append + CoW Compaction** | Mutations append sequentially in $O(1)$ without touching snapshot bytes; `compact()` reclaims deleted/overwritten space and writes compacted sorted TOC & Base Index sections via temp file + `flush()` + `rename()`. |

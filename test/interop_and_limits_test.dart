@@ -69,12 +69,30 @@ Uint8List _decodeSingleBlockLz4Frame(
 }
 
 void main() {
-  group('Two-way /usr/bin/lz4 block interoperability', () {
+  String? findLz4Executable() {
+    for (final candidate in ['lz4', if (!Platform.isWindows) '/usr/bin/lz4']) {
+      try {
+        final res = Process.runSync(candidate, const ['--version']);
+        if (res.exitCode == 0) {
+          return candidate;
+        }
+      } on ProcessException {
+        // Try next candidate.
+      }
+    }
+    return null;
+  }
+
+  final lz4Executable = findLz4Executable();
+
+  group('Two-way lz4 CLI block interoperability', () {
     final codec = Lz4BlockCodec();
 
     test(
-      'walpack Lz4BlockCodec output decodes cleanly in /usr/bin/lz4 -d',
+      'walpack Lz4BlockCodec output decodes cleanly in lz4 -d',
+      skip: lz4Executable == null ? 'lz4 CLI not installed' : null,
       () async {
+        final lz4Cmd = lz4Executable!;
         final rng = Random(77);
         final samples = <Uint8List>[
           Uint8List(0),
@@ -99,7 +117,7 @@ void main() {
           final compressed = codec.encode(raw);
           final framed = _wrapLz4BlockInFrame(compressed, isRaw: false);
 
-          final proc = await Process.start('/usr/bin/lz4', ['-d', '-c']);
+          final proc = await Process.start(lz4Cmd, ['-d', '-c']);
           proc.stdin.add(framed);
           await proc.stdin.close();
 
@@ -125,8 +143,10 @@ void main() {
     );
 
     test(
-      '/usr/bin/lz4 compressed blocks decode cleanly in Lz4BlockCodec',
+      'lz4 CLI compressed blocks decode cleanly in Lz4BlockCodec',
+      skip: lz4Executable == null ? 'lz4 CLI not installed' : null,
       () async {
+        final lz4Cmd = lz4Executable!;
         // Sizes <= 64 KiB fit inside one -B4 (64 KiB) LZ4 frame block.
         final rng = Random(99);
         final samples = <Uint8List>[
@@ -143,7 +163,7 @@ void main() {
 
         for (final raw in samples) {
           final proc = await Process.start(
-            '/usr/bin/lz4',
+            lz4Cmd,
             ['-B4', '--no-frame-crc', '-c'],
           );
           proc.stdin.add(raw);
@@ -153,8 +173,9 @@ void main() {
           await for (final chunk in proc.stdout) {
             frameBytes.add(chunk);
           }
+          final stderrText = await utf8.decodeStream(proc.stderr);
           final code = await proc.exitCode;
-          expect(code, 0);
+          expect(code, 0, reason: 'lz4 encode failed: $stderrText');
 
           final decoded = _decodeSingleBlockLz4Frame(
             frameBytes.takeBytes(),

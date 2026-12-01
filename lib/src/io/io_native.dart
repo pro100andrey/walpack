@@ -826,7 +826,10 @@ abstract base class _FileLockStrategyBase
 }
 
 String _canonicalizePath(String targetPath) {
-  final file = File(targetPath);
+  final normalized = Platform.isWindows
+      ? targetPath.replaceAll('/', r'\')
+      : targetPath;
+  final file = File(normalized);
   final abs = file.absolute.path;
   final sep = Platform.pathSeparator;
   final idx = abs.lastIndexOf(sep);

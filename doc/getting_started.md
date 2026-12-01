@@ -125,7 +125,7 @@ final batch = await pack.readChunks(['page/home', 'asset/logo']);
 final queried = await pack.readIntIndex('order', min: 1, max: 10);
 ```
 
-See [`docs/performance.md`](performance.md) for how read-coalescing and `readCacheBytes` optimize batch throughput.
+See [`doc/performance.md`](performance.md) for how read-coalescing and `readCacheBytes` optimize batch throughput.
 
 ---
 
@@ -159,7 +159,7 @@ switch (result) {
 }
 ```
 
-See [`docs/architecture.md`](architecture.md#3-multi-process-coordination-asyncmutex--generationawarelockstrategy) for `TempDirLockStrategy` vs `AdjacentLockStrategy` and POSIX `fcntl` / Windows handle guidelines.
+See [`doc/architecture.md`](architecture.md#3-multi-process-coordination-asyncmutex--generationawarelockstrategy) for `TempDirLockStrategy` vs `AdjacentLockStrategy` and POSIX `fcntl` / Windows handle guidelines.
 
 ---
 

@@ -117,11 +117,19 @@ void main() {
               ),
           ]);
 
+          final stderrFutures = [
+            for (final p in procs) utf8.decodeStream(p.stderr),
+          ];
           final results = await Future.wait([
             for (final p in procs) p.exitCode,
           ]);
+          final stderrLogs = await Future.wait(stderrFutures);
           for (var i = 0; i < results.length; i++) {
-            expect(results[i], 0, reason: 'worker $i exited non-zero');
+            expect(
+              results[i],
+              0,
+              reason: 'worker $i exited non-zero: ${stderrLogs[i]}',
+            );
           }
 
           await coordinator.sync();

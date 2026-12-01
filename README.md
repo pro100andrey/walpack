@@ -68,16 +68,16 @@ Future<void> main() async {
 
 ## Performance Highlights (Dart AOT)
 
-Measured on Linux x86_64 with `dart compile exe` — full results and tuning guide in [`docs/performance.md`](docs/performance.md):
+Measured on Linux x86_64 with `dart compile exe` — full results and tuning guide in [`doc/performance.md`](doc/performance.md):
 
 | Benchmark | Result | Notes |
 | --- | --- | --- |
-| **Cold open `50.0 MiB` disk pack** | **`0.260 ms`** | Reads header, TOC & WAL index only |
-| **WAL 64B op append** (Memory / Disk `NoLock`) | **`2.79 µs`** / **`5.88 µs`** | ~170k–358k tx/s uncontended |
-| **Multi-handle `sync()`** (up-to-date check) | **`10.95 µs`** | Lock-generation check, no data reopen |
-| **LZ4 Block (pure Dart, 64 KiB)** encode / decode | `258 MiB/s` / **`1,325 MiB/s`** | Pure Dart, runs on Web & WASM too |
+| **Cold open `50.0 MiB` disk pack** | **`0.171 ms`** | Reads header, TOC & WAL index only |
+| **WAL 64B op append** (Memory / Disk `NoLock`) | **`2.06 µs`** / **`4.50 µs`** | ~222k–485k tx/s uncontended |
+| **Multi-handle `sync()`** (up-to-date check) | **`7.08 µs`** | Lock-generation check, no data reopen |
+| **Lazy disk chunk read** (`1 MiB`, CRC32-C) | **`1,103 µs`** | `907 MiB/s` verified sequential transfer |
 | **CRC32-C / XXH32 (pure Dart, 1 MiB)** | `1,124 MiB/s` / **`3,098 MiB/s`** | Slicing-by-8 + algebraic `crc32cCombine` |
-| **CoW `compact()`** (25 MiB pass-through + swap) | **`89.48 ms`** | Streams without decompressing chunks |
+| **CoW `compact()`** (25 MiB pass-through + swap) | **`32.02 ms`** | `781 MiB/s` without decompressing chunks |
 
 ---
 
@@ -85,10 +85,10 @@ Measured on Linux x86_64 with `dart compile exe` — full results and tuning gui
 
 | Guide / Example | Topics Covered |
 | --- | --- |
-| [**Getting Started & Recipes**](docs/getting_started.md) | Installation, `pro_binary` chunks, secondary indexes, `sync()`, OCC, compaction |
-| [**Architecture & Concurrency**](docs/architecture.md) | Snapshots + WAL, read-coalescing, `IoMode`, POSIX `fcntl` & Windows locks |
-| [**Binary Format (`WLPK` v1)**](docs/format_spec.md) | Superblock, sorted TOC & Base Index, WAL `CommitFrame`, `WalPackLimits` |
-| [**Performance & Tuning**](docs/performance.md) | Full AOT benchmarks, caching, codecs, locking & workload fit |
+| [**Getting Started & Recipes**](doc/getting_started.md) | Installation, `pro_binary` chunks, secondary indexes, `sync()`, OCC, compaction |
+| [**Architecture & Concurrency**](doc/architecture.md) | Snapshots + WAL, read-coalescing, `IoMode`, POSIX `fcntl` & Windows locks |
+| [**Binary Format (`WLPK` v1)**](doc/format_spec.md) | Superblock, sorted TOC & Base Index, WAL `CommitFrame`, `WalPackLimits` |
+| [**Performance & Tuning**](doc/performance.md) | Full AOT benchmarks, caching, codecs, locking & memory characteristics |
 | [**Runnable Examples**](example/) | [`basic_example.dart`](example/basic_example.dart) · [`multiprocess_example.dart`](example/multiprocess_example.dart) · [`custom_backend_example.dart`](example/custom_backend_example.dart) |
 
 ---

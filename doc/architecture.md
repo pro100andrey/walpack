@@ -33,7 +33,7 @@
 ## 2. Design Principles
 
 ### Immutable Snapshot + Append-Only WAL ($O(1)$ Saves)
-Instead of rewriting a multi-megabyte archive (`zip`) or maintaining fragmented B-Tree pages (`sqlite`):
+`walpack` separates immutable snapshot data from append-only delta frames:
 - **Lazy Cold Open:** Opening a container reads only the 64-byte Superblock, the compact Base TOC (+ optional Base Index), and WAL frame headers/metadata sections. Large chunks and WAL blobs (`> 64 KiB`) are skipped until requested via `readChunk()` / `readChunks()`.
 - **$O(1)$ Commits:** Every save appends a single self-contained, CRC32-C-sealed `CommitFrame` sequentially to EOF without rewriting existing snapshot bytes.
 
@@ -78,7 +78,7 @@ Sharing one `.wpk` file across multiple processes (e.g., GUI editor + background
 ## 4. Incremental `sync()`, `WalPackLimits`, and Crash Recovery
 
 - **Incremental `sync()`:** Each handle tracks `(generation, walEndOffset, lastSeq)`. Under `GenerationAwareLockStrategy`, `sync()` checks the lock-file generation without reopening data descriptors when unchanged, seeks straight to `walEndOffset`, and applies only trailing WAL frames (`SyncAppended` / `SyncUpToDate`). If `fileLength < _walEndOffset` unexpectedly, `_syncLocked` forces a descriptor reopen before failing.
-- **Bounded Decoding (`WalPackLimits`):** Caps Base TOC sizes, entry counts, key/value lengths, WAL header sizes, frame payload sizes, raw chunk lengths, Base Index sizes, and bounded streaming `ZLibChunkCodec` output (protecting against zip bombs) before large allocations occur.
+- **Bounded Decoding (`WalPackLimits`):** Caps Base TOC sizes, entry counts, key/value lengths, WAL header sizes, frame payload sizes, raw chunk lengths, Base Index sizes, and bounded streaming `ZLibChunkCodec` output (protecting against decompression bombs) before large allocations occur.
 - **Rollback & Recovery:** Failed `writeSegmentsAt` / `flush` calls inside a live commit trigger immediate best-effort `truncate(_walEndOffset)` rollback. Unclean tails left after sudden power loss are bounded-scanned and truncated cleanly on writable open.
 - **Durability Note (`flush()` vs `fsync(dirfd)`):** Pure `dart:io` provides file `RandomAccessFile.flush()`, not OS parent-directory `fsync(dirfd)`. File bytes are flushed before atomic `rename()`, while directory entry persistence after sudden power cut follows OS filesystem journaling semantics unless a custom `StorageBackend` adds `fsync(dirfd)`.
 

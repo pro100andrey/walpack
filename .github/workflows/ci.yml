@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main, init]
+  pull_request:
+    branches: [main]
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+      - run: dart pub get
+      - run: dart format --output=none --set-exit-if-changed lib test example performance tool
+      - run: dart analyze --fatal-infos --fatal-warnings
+      - run: dart pub publish --dry-run
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+      - name: Install lz4 CLI on Linux
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y lz4
+      - run: dart pub get
+      - run: dart test -r expanded
+      - run: dart --enable-asserts run example/basic_example.dart
+      - run: dart --enable-asserts run example/multiprocess_example.dart
+      - run: dart --enable-asserts run example/custom_backend_example.dart
+
+  web-js:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: dart pub get
+      - run: dart compile js tool/js_runtime_test.dart -o /tmp/wpk_js_test.js
+      - run: node /tmp/wpk_js_test.js
