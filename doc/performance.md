@@ -1,14 +1,14 @@
 # Performance & Tuning Guide
 
-`walpack` is engineered in pure Dart for high throughput in AOT without C/FFI overhead. Below are verified AOT measurements from the benchmark suites in [`performance/`](../performance/) together with practical configuration advice.
+`walpack` is engineered in pure Dart for high throughput in AOT without C/FFI overhead. Below are verified AOT measurements from the benchmark suites in [`benchmark/`](../benchmark/) together with practical configuration advice.
 
 ---
 
 ## 1. Benchmark Results (Dart AOT, Linux x86_64)
 
-Measured with `dart compile exe` on the included benchmark suites (`performance/integrity_bench.dart`, `performance/codec_bench.dart`, and `performance/walpack_bench.dart` using `Directory.systemTemp`):
+Measured with `dart compile exe` on the included benchmark suites (`benchmark/integrity_bench.dart`, `benchmark/codec_bench.dart`, and `benchmark/walpack_bench.dart` using `Directory.systemTemp`):
 
-### Integrity Primitives (`performance/integrity_bench.dart`)
+### Integrity Primitives (`benchmark/integrity_bench.dart`)
 
 | Operation | Latency | Throughput |
 | --- | --- | --- |
@@ -19,7 +19,7 @@ Measured with `dart compile exe` on the included benchmark suites (`performance/
 | **XXH32 (32-bit stripe loop)** — 64 KiB | `23.60 µs/op` | `2,648.5 MiB/s` |
 | **XXH32 (32-bit stripe loop)** — 1 MiB | `322.84 µs/op` | `3,097.5 MiB/s` |
 
-### Compression Codecs (`performance/codec_bench.dart`)
+### Compression Codecs (`benchmark/codec_bench.dart`)
 
 | Codec & Payload | Encode | Decode | Ratio |
 | --- | --- | --- | --- |
@@ -28,7 +28,7 @@ Measured with `dart compile exe` on the included benchmark suites (`performance/
 | **LZ4 Block (pure Dart)** — 512 KiB | `2,146.12 µs` (`233.0 MiB/s`) | `651.24 µs` (`767.8 MiB/s`) | `1.91x` |
 | **ZLib (native `dart:io`)** — 512 KiB | `10,741.25 µs` (`46.5 MiB/s`) | `877.42 µs` (`569.9 MiB/s`) | `3.03x` |
 
-### End-to-End Container (`performance/walpack_bench.dart`)
+### End-to-End Container (`benchmark/walpack_bench.dart`)
 
 | Operation | Latency | Throughput / Notes |
 | --- | --- | --- |
@@ -48,9 +48,9 @@ Measured with `dart compile exe` on the included benchmark suites (`performance/
 ## 2. Reproducing Benchmarks Locally
 
 ```bash
-dart compile exe performance/integrity_bench.dart -o /tmp/wpk_integrity && /tmp/wpk_integrity && rm -f /tmp/wpk_integrity
-dart compile exe performance/codec_bench.dart -o /tmp/wpk_codec && /tmp/wpk_codec && rm -f /tmp/wpk_codec
-dart compile exe performance/walpack_bench.dart -o /tmp/wpk_bench && /tmp/wpk_bench && rm -f /tmp/wpk_bench
+dart compile exe benchmark/integrity_bench.dart -o /tmp/wpk_integrity && /tmp/wpk_integrity && rm -f /tmp/wpk_integrity
+dart compile exe benchmark/codec_bench.dart -o /tmp/wpk_codec && /tmp/wpk_codec && rm -f /tmp/wpk_codec
+dart compile exe benchmark/walpack_bench.dart -o /tmp/wpk_bench && /tmp/wpk_bench && rm -f /tmp/wpk_bench
 ```
 
 ---

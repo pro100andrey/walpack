@@ -89,7 +89,7 @@ Measured on Linux x86_64 with `dart compile exe` — full results and tuning gui
 | [**Architecture & Concurrency**](doc/architecture.md) | Snapshots + WAL, read-coalescing, `IoMode`, POSIX `fcntl` & Windows locks |
 | [**Binary Format (`WLPK` v1)**](doc/format_spec.md) | Superblock, sorted TOC & Base Index, WAL `CommitFrame`, `WalPackLimits` |
 | [**Performance & Tuning**](doc/performance.md) | Full AOT benchmarks, caching, codecs, locking & memory characteristics |
-| [**Runnable Examples**](example/) | [`basic_example.dart`](example/basic_example.dart) · [`multiprocess_example.dart`](example/multiprocess_example.dart) · [`custom_backend_example.dart`](example/custom_backend_example.dart) |
+| [**Runnable Examples**](example/) | [`main.dart`](example/main.dart) · [`multiprocess_example.dart`](example/multiprocess_example.dart) · [`custom_backend_example.dart`](example/custom_backend_example.dart) |
 
 ---
 

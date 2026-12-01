@@ -15,7 +15,7 @@ jobs:
         with:
           sdk: stable
       - run: dart pub get
-      - run: dart format --output=none --set-exit-if-changed lib test example performance tool
+      - run: dart format --output=none --set-exit-if-changed lib test example benchmark tool
       - run: dart analyze --fatal-infos --fatal-warnings
       - run: dart pub publish --dry-run
 
@@ -35,7 +35,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y lz4
       - run: dart pub get
       - run: dart test -r expanded
-      - run: dart --enable-asserts run example/basic_example.dart
+      - run: dart --enable-asserts run example/main.dart
       - run: dart --enable-asserts run example/multiprocess_example.dart
       - run: dart --enable-asserts run example/custom_backend_example.dart
 
