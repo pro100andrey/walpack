@@ -354,10 +354,11 @@ abstract base class _FileLockStrategyBase
   }
 }
 
-/// Canonicalizes [targetPath] by resolving symlinks (or its parent directory
-/// when [targetPath] does not yet exist).
+/// Canonicalizes [targetPath] by resolving symlinks (including dangling
+/// symlinks whose target does not yet exist, or the parent directory when
+/// [targetPath] does not yet exist).
 @internal
-String canonicalizePath(String targetPath) {
+String canonicalizePath(String targetPath, {int depth = 0}) {
   final normalized = Platform.isWindows
       ? targetPath.replaceAll('/', r'\')
       : targetPath;
@@ -367,6 +368,25 @@ String canonicalizePath(String targetPath) {
     // Resolves symlinks to the file itself (and, on Windows, its true case).
     try {
       return file.resolveSymbolicLinksSync();
+    } on Object {
+      // Fall through to link/parent resolution.
+    }
+  }
+  // Handle dangling symlinks so a not-yet-created container resolves to the
+  // same lock path before and after creation.
+  if (depth < 16 && FileSystemEntity.isLinkSync(abs)) {
+    try {
+      final rawTarget = Link(abs).targetSync();
+      final isAbsolute = Platform.isWindows
+          ? (rawTarget.length >= 2 && rawTarget[1] == ':') ||
+                rawTarget.startsWith(r'\\') ||
+                rawTarget.startsWith('/')
+          : rawTarget.startsWith('/');
+      final sep = Platform.pathSeparator;
+      final resolved = isAbsolute
+          ? rawTarget
+          : '${File(abs).parent.path}$sep$rawTarget';
+      return canonicalizePath(resolved, depth: depth + 1);
     } on Object {
       // Fall through to parent-only resolution.
     }

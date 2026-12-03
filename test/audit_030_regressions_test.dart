@@ -13,7 +13,7 @@ import 'package:walpack/src/format/superblock.dart';
 import 'package:walpack/src/format/toc.dart';
 import 'package:walpack/src/format/wal_frame.dart';
 import 'package:walpack/src/io/file_lock_strategy.dart'
-    show isLockContentionError;
+    show canonicalizePath, isLockContentionError;
 import 'package:walpack/src/io/posix_fs.dart';
 import 'package:walpack/src/testing/shared_memory.dart';
 import 'package:walpack/walpack.dart';
@@ -678,27 +678,65 @@ void main() {
     );
 
     test(
-      'sealed COMT last frame with payload bit-rot is rejected instead of '
-      'truncated',
+      'sealed COMT last frame with payload CRC mismatch quarantines to '
+      '<path>.torn.<seq> and heals',
       () async {
-        final backend = MemoryStorageBackend();
-        final pack = await WalPack.open(backend: backend);
+        final dir = Directory.systemTemp.createTempSync('wpk_torn_');
+        addTearDown(() => dir.deleteSync(recursive: true));
+        final path = '${dir.path}/db.wpk';
+
+        final pack = await WalPack.openFile(path);
         await pack.putChunk('k1', _utf8('first'), codecId: codecIdNone);
         await pack.putChunk('k2', _utf8('second'), codecId: codecIdNone);
         final frames = await pack.readWalFrames();
         final last = frames.last;
-        final bytes = backend.toBytes();
         await pack.close();
+        if (!Platform.isWindows) {
+          PosixFs.chmod(path, 384); // 0600
+        }
 
-        // Flip a payload bit in the last frame while header + COMT stay intact.
+        // Flip a payload bit in the last frame while header + COMT stay intact
+        // (identical on disk to out-of-order power-loss page writeback).
+        final bytes = File(path).readAsBytesSync();
         bytes[last.fileOffset + last.frameLength - frameTrailerSize - 2] ^=
             0x01;
-        final mutatedBackend = MemoryStorageBackend.fromBytes(bytes);
+        final expectedCut = Uint8List.fromList(
+          bytes.sublist(last.fileOffset, last.fileOffset + last.frameLength),
+        );
+        File(path).writeAsBytesSync(bytes);
+
+        // 1. autoRecoverTornTail: false refuses to open and leaves bytes alone.
         await expectLater(
-          WalPack.open(backend: mutatedBackend),
+          WalPack.openFile(
+            path,
+            options: const WalPackOptions(autoRecoverTornTail: false),
+          ),
           throwsA(isA<WalPackCorruptException>()),
         );
-        expect(await mutatedBackend.length(), bytes.length);
+        expect(File(path).lengthSync(), bytes.length);
+
+        // 2. Default writable open quarantines the frame to <path>.torn.2 and
+        // heals the container so writes resume cleanly.
+        final healed = await WalPack.openFile(path);
+        expect(healed.lastSeq, 1);
+        expect(await healed.readChunk('k1'), equals(_utf8('first')));
+        expect(healed.containsChunk('k2'), isFalse);
+        expect(healed.stats.recoveredTornBytes, last.frameLength);
+        expect(healed.stats.quarantinedTornBytes, last.frameLength);
+        final qPath = healed.stats.quarantinedTailPath;
+        expect(qPath, isNotNull);
+        expect(qPath, endsWith('.torn.2'));
+        final qFile = File(qPath!);
+        expect(qFile.existsSync(), isTrue);
+        expect(qFile.readAsBytesSync(), equals(expectedCut));
+        if (!Platform.isWindows) {
+          expect(qFile.statSync().mode & 0x1FF, 384);
+        }
+
+        // Container remains cleanly writable and valid.
+        await healed.putChunk('k3', _utf8('third'));
+        expect((await healed.verifyIntegrity()).isValid, isTrue);
+        await healed.close();
       },
     );
 
@@ -1061,6 +1099,290 @@ void main() {
       );
     },
   );
+
+  group('Code-review & v0.3.0 follow-up regressions', () {
+    test(
+      '64-byte WLPK v1 file throws WalPackUnsupportedVersionException',
+      () async {
+        // Build a minimal 64-byte WLPK v1 header ("WLPK" + version=1).
+        final v1 = Uint8List(64)
+          ..[0] = superblockMagic0
+          ..[1] = superblockMagic1
+          ..[2] = superblockMagic2
+          ..[3] = superblockMagic3
+          ..[4] = 1
+          ..[5] = 0;
+
+        await expectLater(
+          WalPack.inMemory(initialBytes: v1),
+          throwsA(isA<WalPackUnsupportedVersionException>()),
+        );
+
+        final dir = Directory.systemTemp.createTempSync('wpk_v1_');
+        addTearDown(() => dir.deleteSync(recursive: true));
+        final path = '${dir.path}/legacy.wpk';
+        File(path).writeAsBytesSync(v1);
+        await expectLater(
+          WalPack.openFile(path),
+          throwsA(isA<WalPackUnsupportedVersionException>()),
+        );
+
+        // Also check _syncLocked and verifyIntegrity on a file replaced by v1.
+        final mem = MemoryStorageBackend();
+        final pack = await WalPack.open(backend: mem);
+        await mem.truncate(0);
+        await mem.writeSegmentsAt(0, [v1]);
+        await expectLater(
+          pack.sync(forceReopen: true),
+          throwsA(isA<WalPackUnsupportedVersionException>()),
+        );
+        final report = await pack.verifyIntegrity();
+        expect(report.isValid, isFalse);
+        expect(
+          report.errors.join(),
+          contains('WalPackUnsupportedVersionException'),
+        );
+        await pack.close();
+      },
+    );
+
+    test(
+      'damaged frame followed by intact unsupported future frame is not '
+      'truncated',
+      () async {
+        final backend = MemoryStorageBackend();
+        final pack = await WalPack.open(backend: backend);
+        await pack.putChunk('k1', _utf8('one'), codecId: codecIdNone);
+        await pack.putChunk('k2', _utf8('two'), codecId: codecIdNone);
+        final frames = await pack.readWalFrames();
+        final baseBytes = backend.toBytes();
+        await pack.close();
+
+        // Append an intact future-version frame (unknown frameType=2) at seq 3.
+        final futureFrame = BinaryWriter()
+          ..writeUint8(walHeaderMagic0)
+          ..writeUint8(walHeaderMagic1)
+          ..writeUint8(walHeaderMagic2)
+          ..writeUint8(walHeaderMagic3)
+          ..writeUint8(2) // unsupported non-skippable frameType
+          ..writeUint8(0)
+          ..writeUint16(0, .little);
+        writeSafeUint64(futureFrame, 3);
+        futureFrame.writeUint32(4, .little);
+        final hdrCrc = crc32c(futureFrame.toBytes(), 0, 20);
+        futureFrame
+          ..writeUint32(hdrCrc, .little)
+          ..writeBytes(Uint8List.fromList([1, 2, 3, 4]));
+        final payCrc = crc32c(Uint8List.fromList([1, 2, 3, 4]));
+        futureFrame
+          ..writeUint32(payCrc, .little)
+          ..writeUint8(walTrailerMagic0)
+          ..writeUint8(walTrailerMagic1)
+          ..writeUint8(walTrailerMagic2)
+          ..writeUint8(walTrailerMagic3);
+
+        final combined = Uint8List.fromList([
+          ...baseBytes,
+          ...futureFrame.takeBytes(),
+        ]);
+        // Corrupt seq 2's header so _findLaterFrame must inspect seq 3.
+        combined[frames[1].fileOffset + 2] ^= 0xFF;
+
+        final checkBackend = MemoryStorageBackend.fromBytes(combined);
+        await expectLater(
+          WalPack.open(backend: checkBackend),
+          throwsA(isA<WalPackCorruptException>()),
+        );
+        // Must NOT have truncated seq 3!
+        expect(await checkBackend.length(), combined.length);
+      },
+    );
+
+    test(
+      'compaction sweeps dead-PID temp files without touching live-PID temps',
+      () async {
+        final dir = Directory.systemTemp.createTempSync('wpk_sweep_');
+        addTearDown(() => dir.deleteSync(recursive: true));
+        final path = '${dir.path}/c.wpk';
+        final pack = await WalPack.openFile(path);
+        await pack.putChunk('a', _utf8('v1'));
+
+        final deadTmp = File('$path.compact.99999999.0.tmp')
+          ..writeAsStringSync('dead');
+        final liveTmp = File('$path.compact.$pid.99.tmp')
+          ..writeAsStringSync('live');
+
+        await pack.compact();
+        expect(deadTmp.existsSync(), isFalse);
+        expect(liveTmp.existsSync(), isTrue);
+        await pack.close();
+      },
+      testOn: 'linux || mac-os',
+    );
+
+    test(
+      'decodeSuperblock enforces reserved zero bytes and printable ASCII appId',
+      () {
+        Uint8List reseal(Uint8List raw) {
+          final crc = crc32c(raw, 0, superblockCrcOffset);
+          ByteData.sublistView(
+            raw,
+          ).setUint32(superblockCrcOffset, crc, Endian.little);
+          return raw;
+        }
+
+        // Non-zero reserved0 (bytes 10..11) rejected when no unknown compat.
+        final badRes0 = encodeSuperblock(Superblock.initial())..[10] = 0x01;
+        expect(
+          () => decodeSuperblock(reseal(badRes0)),
+          throwsA(isA<WalPackCorruptException>()),
+        );
+
+        // Non-zero reserved bytes (68..123) rejected when no unknown compat.
+        final badResTail = encodeSuperblock(Superblock.initial())..[80] = 0x42;
+        expect(
+          () => decodeSuperblock(reseal(badResTail)),
+          throwsA(isA<WalPackCorruptException>()),
+        );
+
+        // Non-zero reserved bytes ARE allowed with an unknown compatFlag.
+        final compatWithExt = encodeSuperblock(
+          const Superblock(
+            formatVersion: walPackFormatVersion,
+            compatFlags: 1 << 4,
+            appId: null,
+            generation: 1,
+            tocOffset: superblockSize,
+            tocLength: 0,
+            tocCrc32: 0,
+            walStartOffset: superblockSize,
+            baseSeq: 0,
+            entryCount: 0,
+          ),
+        )..[80] = 0x42;
+        expect(decodeSuperblock(reseal(compatWithExt)).compatFlags, 1 << 4);
+
+        // Partial-zero / non-printable appId rejected.
+        final badAppId = encodeSuperblock(Superblock.initial())..[12] = 0x01;
+        expect(
+          () => decodeSuperblock(reseal(badAppId)),
+          throwsA(isA<WalPackCorruptException>()),
+        );
+      },
+    );
+
+    test(
+      'transient-handle reads see new peer keys and never mix generations',
+      () async {
+        final dir = Directory.systemTemp.createTempSync('wpk_trans_');
+        addTearDown(() => dir.deleteSync(recursive: true));
+        final path = '${dir.path}/t.wpk';
+
+        final writer = await WalPack.openFile(path);
+        await writer.putChunk('p/1', _utf8('gen1-a'));
+        await writer.putChunk('p/2', _utf8('gen1-b'));
+
+        final reader = await WalPack.open(
+          backend: await IoStorageBackend.open(
+            path,
+            createIfMissing: false,
+            readOnly: true,
+            keepHandleOpen: false,
+          ),
+          options: WalPackOptions(
+            readOnly: true,
+            readCacheBytes: 1 << 20,
+            lockStrategy: AdjacentLockStrategy(path, readOnly: true),
+          ),
+        );
+
+        // Warm cache for p/1 ONLY (p/2 stays uncached).
+        expect(await reader.readChunk('p/1'), equals(_utf8('gen1-a')));
+
+        // Peer rewrites both p/1 and p/2 via compact(rewrite:) and adds p/3.
+        await writer.compact(
+          rewrite: (b) {
+            b
+              ..putChunk('p/1', _utf8('gen2-a'))
+              ..putChunk('p/2', _utf8('gen2-b'))
+              ..putChunk('p/3', _utf8('gen2-c'));
+          },
+        );
+
+        // Batch read with p/1 (cached gen1) + p/2 (miss) must NOT return a
+        // torn mix of gen1-a + gen2-b!
+        final batch = await reader.readChunks(['p/1', 'p/2']);
+        expect(batch['p/1'], equals(_utf8('gen2-a')));
+        expect(batch['p/2'], equals(_utf8('gen2-b')));
+
+        // Peer adds a brand-new prefix 'q/1' and compacts.
+        await writer.putChunk('q/1', _utf8('fresh-q'));
+        await writer.compact();
+        expect(await reader.readChunk('q/1'), equals(_utf8('fresh-q')));
+        final qPrefix = await reader.readPrefix('q/');
+        expect(qPrefix['q/1'], equals(_utf8('fresh-q')));
+
+        await reader.close();
+        await writer.close();
+      },
+    );
+
+    test(
+      'compact(retainOpsAfterSeq:) rejects bit-rotted retained op before swap',
+      () async {
+        final mem = MemoryStorageBackend();
+        final pack = await WalPack.open(backend: mem);
+        await pack.commit((tx) {
+          tx
+            ..putChunk('big', _blob(80 * 1024, 3), codecId: codecIdNone)
+            ..appendOp(opType: 5, payload: _utf8('op-payload-bytes'));
+        });
+        await pack.putChunk('tail', _utf8('ok'));
+        final frames = await pack.readWalFrames();
+        final opOffset = frames.first.ops.single.fileOffset;
+
+        // Flip a byte inside the retained op on disk; compact must fail BEFORE
+        // replacing the container instead of writing an unopenable file.
+        mem.bytesView()[opOffset + 2] ^= 0x01;
+        await expectLater(
+          pack.compact(retainOpsAfterSeq: 0),
+          throwsA(isA<WalPackCorruptException>()),
+        );
+        expect(pack.generation, 1);
+        await pack.close();
+      },
+    );
+
+    test(
+      'dangling symlinks are safe in createPrivateTempFile and '
+      'canonicalizePath',
+      () {
+        final dir = Directory.systemTemp.createTempSync('wpk_sym_');
+        addTearDown(() => dir.deleteSync(recursive: true));
+
+        // 1. Dangling symlink at a temp path is unlinked cleanly without
+        // creating the symlink target.
+        final victim = '${dir.path}/victim.txt';
+        final tmpLink = '${dir.path}/temp.tmp';
+        Link(tmpLink).createSync(victim);
+        PosixFs.createPrivateTempFile(tmpLink);
+        expect(File(victim).existsSync(), isFalse);
+        expect(FileSystemEntity.isLinkSync(tmpLink), isFalse);
+        expect(File(tmpLink).existsSync(), isTrue);
+
+        // 2. Dangling symlink to a not-yet-created container resolves to the
+        // same canonical path before and after creation.
+        final realPath = '${dir.path}/real.wpk';
+        final linkPath = '${dir.path}/link.wpk';
+        Link(linkPath).createSync('real.wpk');
+        final beforeCreate = canonicalizePath(linkPath);
+        File(realPath).writeAsBytesSync(Uint8List(0));
+        final afterCreate = canonicalizePath(linkPath);
+        expect(beforeCreate, equals(afterCreate));
+      },
+      testOn: 'linux || mac-os',
+    );
+  });
 }
 
 final class _GatedReadBackend implements StorageBackend {

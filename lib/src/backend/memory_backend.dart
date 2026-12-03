@@ -11,7 +11,10 @@ import 'storage_backend.dart';
 /// state captured by [flush] (or an [atomicReplace]) survives
 /// [simulateCrash], so tests can detect missing or misordered flushes.
 final class MemoryStorageBackend
-    implements FastCopyStorageBackend, AtomicSwapLifecycleBackend {
+    implements
+        FastCopyStorageBackend,
+        AtomicSwapLifecycleBackend,
+        QuarantineStorageBackend {
   /// Creates an empty [MemoryStorageBackend] with [initialCapacity].
   MemoryStorageBackend({
     int initialCapacity = 4096,
@@ -31,6 +34,9 @@ final class MemoryStorageBackend
 
   /// Whether unflushed writes are discarded by [simulateCrash].
   final bool trackDurability;
+
+  /// Quarantined tail bytes saved by [quarantineTornTail], keyed by `seq`.
+  final Map<int, Uint8List> quarantinedTails = {};
 
   Uint8List _buffer;
   int _length;
@@ -245,6 +251,22 @@ final class MemoryStorageBackend
   }
 
   @override
+  Future<String?> quarantineTornTail({
+    required int offset,
+    required int length,
+    required int seq,
+  }) async {
+    _ensureOpen();
+    if (length <= 0 || offset < 0 || offset + length > _length) {
+      return null;
+    }
+    quarantinedTails[seq] = Uint8List.fromList(
+      Uint8List.sublistView(_buffer, offset, offset + length),
+    );
+    return 'memory://torn/$seq';
+  }
+
+  @override
   Future<void> reopen() async {
     _ensureOpen();
   }
@@ -270,7 +292,8 @@ final class InjectedFaultException implements Exception {
 
 /// Delegating [StorageBackend] wrapper that injects partial writes, mid-write
 /// crashes, and compaction swap failures for deterministic crash-safety tests.
-final class FaultInjectionBackend implements AtomicSwapLifecycleBackend {
+final class FaultInjectionBackend
+    implements AtomicSwapLifecycleBackend, QuarantineStorageBackend {
   /// Wraps [inner] with configurable fault injection triggers.
   FaultInjectionBackend(this.inner);
 
@@ -409,6 +432,18 @@ final class FaultInjectionBackend implements AtomicSwapLifecycleBackend {
         'Simulated failure after atomic compaction swap',
       );
     }
+  }
+
+  @override
+  Future<String?> quarantineTornTail({
+    required int offset,
+    required int length,
+    required int seq,
+  }) {
+    if (inner case final QuarantineStorageBackend q) {
+      return q.quarantineTornTail(offset: offset, length: length, seq: seq);
+    }
+    return Future<String?>.value();
   }
 
   @override

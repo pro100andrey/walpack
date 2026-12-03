@@ -59,7 +59,8 @@ final class IoStorageBackend
     implements
         FastCopyStorageBackend,
         TransientHandleStorageBackend,
-        AtomicSwapLifecycleBackend {
+        AtomicSwapLifecycleBackend,
+        QuarantineStorageBackend {
   IoStorageBackend._(
     this.path,
     this._raf, {
@@ -119,6 +120,7 @@ final class IoStorageBackend
 
   final _ioMutex = AsyncMutex();
   RandomAccessFile? _raf;
+  var _darwinSyncFd = -1;
   Uint8List? _stagingBuffer;
   var _closed = false;
   var _tempCounter = 0;
@@ -146,8 +148,19 @@ final class IoStorageBackend
       path,
     ).openSync(mode: readOnly ? FileMode.read : FileMode.append);
     _raf = opened;
+    if (!readOnly && _darwinSyncFd < 0) {
+      _darwinSyncFd = PosixFs.openDarwinSyncFd(resolveReplaceTarget(path));
+    }
     _knownPos = -1;
     return opened;
+  }
+
+  void _closeDarwinSyncFd() {
+    final fd = _darwinSyncFd;
+    if (fd >= 0) {
+      _darwinSyncFd = -1;
+      PosixFs.closeFd(fd);
+    }
   }
 
   void _releaseIfTransient() {
@@ -155,6 +168,7 @@ final class IoStorageBackend
       final raf = _raf;
       _raf = null;
       _knownPos = -1;
+      _closeDarwinSyncFd();
       raf?.closeSync();
     }
   }
@@ -360,70 +374,57 @@ final class IoStorageBackend
     required int length,
     required StorageBackend dest,
     required int destOffset,
-  }) {
+  }) async {
     if (sourceOffset < 0 || length < 0 || destOffset < 0) {
-      return Future<void>.error(
-        RangeError(
-          'Negative copy argument: sourceOffset=$sourceOffset, '
-          'length=$length, destOffset=$destOffset',
-        ),
+      throw RangeError(
+        'Negative copy argument: sourceOffset=$sourceOffset, '
+        'length=$length, destOffset=$destOffset',
       );
     }
     if (length == 0) {
-      return Future<void>.value();
+      return;
     }
-    return _ioMutex.synchronized(() async {
-      final raf = _requireOpen();
-      final copyBufSize = length < _fastCopyBufferSize
-          ? length
-          : _fastCopyBufferSize;
-      final buffer = Uint8List(copyBufSize);
-      final useAsyncDest = dest is IoStorageBackend && dest.ioMode == .async;
-      final useAsync = ioMode == .async || useAsyncDest;
+    // Stream in bounded chunks holding only ONE backend's _ioMutex at a time
+    // so concurrent bidirectional copies can never ABBA-deadlock.
+    final copyBufSize = length < _fastCopyBufferSize
+        ? length
+        : _fastCopyBufferSize;
+    final buffer = Uint8List(copyBufSize);
+    final useAsync = ioMode == .async;
+    var copied = 0;
 
-      try {
-        if (dest is IoStorageBackend &&
-            !dest.readOnly &&
-            !identical(dest, this)) {
-          await dest._ioMutex.synchronized(() async {
-            final destRaf = dest._requireOpen();
-            try {
-              await _copyDirect(
-                srcRaf: raf,
-                dest: dest,
-                destRaf: destRaf,
-                buffer: buffer,
-                sourceOffset: sourceOffset,
-                destOffset: destOffset,
-                length: length,
-                useAsync: useAsync,
-              );
-            } on Object {
-              dest._knownPos = -1;
-              rethrow;
-            } finally {
-              dest._releaseIfTransient();
-            }
-          });
-        } else {
-          await _copyToGenericDest(
-            srcRaf: raf,
-            dest: dest,
-            buffer: buffer,
-            sourceOffset: sourceOffset,
-            destOffset: destOffset,
-            length: length,
-            useAsync: useAsync,
-          );
+    while (copied < length) {
+      final rem = length - copied;
+      final take = rem > copyBufSize ? copyBufSize : rem;
+      final readOffset = sourceOffset + copied;
+      await _ioMutex.synchronized(() async {
+        final raf = _requireOpen();
+        try {
+          if (useAsync) {
+            await _seekAsync(raf, readOffset);
+          } else {
+            _seekSync(raf, readOffset);
+          }
+          final read = useAsync
+              ? await raf.readInto(buffer, 0, take)
+              : raf.readIntoSync(buffer, 0, take);
+          if (read != take) {
+            _throwShortCopyRead(readOffset, take, read);
+          }
+          _knownPos = readOffset + read;
+        } on Object {
+          _knownPos = -1;
+          rethrow;
+        } finally {
+          _releaseIfTransient();
         }
-        _knownPos = sourceOffset + length;
-      } on Object {
-        _knownPos = -1;
-        rethrow;
-      } finally {
-        _releaseIfTransient();
-      }
-    });
+      });
+      await dest.writeSegmentsAt(
+        destOffset + copied,
+        [Uint8List.sublistView(buffer, 0, take)],
+      );
+      copied += take;
+    }
   }
 
   Never _throwShortCopyRead(int offset, int expected, int actual) {
@@ -431,77 +432,6 @@ final class IoStorageBackend
     throw RangeError(
       'Short copy read at $offset: expected $expected, got $actual',
     );
-  }
-
-  Future<void> _copyDirect({
-    required RandomAccessFile srcRaf,
-    required IoStorageBackend dest,
-    required RandomAccessFile destRaf,
-    required Uint8List buffer,
-    required int sourceOffset,
-    required int destOffset,
-    required int length,
-    required bool useAsync,
-  }) async {
-    final bufSize = buffer.length;
-    if (useAsync) {
-      await _seekAsync(srcRaf, sourceOffset);
-      await dest._seekAsync(destRaf, destOffset);
-    } else {
-      _seekSync(srcRaf, sourceOffset);
-      dest._seekSync(destRaf, destOffset);
-    }
-    var copied = 0;
-    while (copied < length) {
-      final rem = length - copied;
-      final take = rem > bufSize ? bufSize : rem;
-      final read = useAsync
-          ? await srcRaf.readInto(buffer, 0, take)
-          : srcRaf.readIntoSync(buffer, 0, take);
-      if (read != take) {
-        _throwShortCopyRead(sourceOffset + copied, take, read);
-      }
-      if (useAsync) {
-        await destRaf.writeFrom(buffer, 0, read);
-      } else {
-        destRaf.writeFromSync(buffer, 0, read);
-      }
-      copied += read;
-    }
-    dest._knownPos = destOffset + length;
-  }
-
-  Future<void> _copyToGenericDest({
-    required RandomAccessFile srcRaf,
-    required StorageBackend dest,
-    required Uint8List buffer,
-    required int sourceOffset,
-    required int destOffset,
-    required int length,
-    required bool useAsync,
-  }) async {
-    final bufSize = buffer.length;
-    if (useAsync) {
-      await _seekAsync(srcRaf, sourceOffset);
-    } else {
-      _seekSync(srcRaf, sourceOffset);
-    }
-    var copied = 0;
-    while (copied < length) {
-      final rem = length - copied;
-      final take = rem > bufSize ? bufSize : rem;
-      final read = useAsync
-          ? await srcRaf.readInto(buffer, 0, take)
-          : srcRaf.readIntoSync(buffer, 0, take);
-      if (read != take) {
-        _throwShortCopyRead(sourceOffset + copied, take, read);
-      }
-      await dest.writeSegmentsAt(
-        destOffset + copied,
-        [Uint8List.sublistView(buffer, 0, read)],
-      );
-      copied += read;
-    }
   }
 
   @override
@@ -539,10 +469,14 @@ final class IoStorageBackend
       try {
         if (ioMode == .sync) {
           raf.flushSync();
-          PosixFs.fullSyncFileOnDarwin(path);
+          if (_darwinSyncFd >= 0) {
+            PosixFs.syncFd(_darwinSyncFd);
+          }
         } else {
           await raf.flush();
-          await PosixFs.fullSyncFileOnDarwinAsync(path);
+          if (_darwinSyncFd >= 0) {
+            await PosixFs.syncFdAsync(_darwinSyncFd);
+          }
         }
         if (_needsDirectorySync) {
           final dir = File(path).absolute.parent.path;
@@ -610,6 +544,7 @@ final class IoStorageBackend
       await _ioMutex.synchronized(() async {
         final oldRaf = _raf;
         _knownPos = -1;
+        _closeDarwinSyncFd();
         onBeforeSwap?.call();
         if (Platform.isWindows || !keepHandleOpen) {
           _raf = null;
@@ -621,6 +556,7 @@ final class IoStorageBackend
           onAfterSwap?.call();
           if (keepHandleOpen) {
             _raf = await File(path).open(mode: FileMode.append);
+            _darwinSyncFd = PosixFs.openDarwinSyncFd(targetPath);
           }
         } else {
           await tempFile.rename(targetPath);
@@ -635,6 +571,7 @@ final class IoStorageBackend
             }
           }
           _raf = await File(path).open(mode: FileMode.append);
+          _darwinSyncFd = PosixFs.openDarwinSyncFd(targetPath);
         }
         // Make the rename itself durable before reporting success.
         final dir = File(targetPath).absolute.parent.path;
@@ -668,19 +605,102 @@ final class IoStorageBackend
   }
 
   @override
+  Future<String?> quarantineTornTail({
+    required int offset,
+    required int length,
+    required int seq,
+  }) async {
+    if (readOnly || length <= 0) {
+      return null;
+    }
+    if (_closed) {
+      throw StateError('IoStorageBackend ($path) is closed');
+    }
+    final targetPath = resolveReplaceTarget(path);
+    final originalMode = readPermissionBits(targetPath);
+    var destPath = '$targetPath.torn.$seq';
+    var suffix = 1;
+    while (FileSystemEntity.typeSync(destPath, followLinks: false) !=
+        FileSystemEntityType.notFound) {
+      destPath = '$targetPath.torn.$seq.${suffix++}';
+    }
+
+    final tempPath = '$destPath.tmp.$pid.${_tempCounter++}';
+    final tempFile = File(tempPath);
+    PosixFs.createPrivateTempFile(tempPath, mode: originalMode);
+    final destBackend = await IoStorageBackend.open(
+      tempPath,
+      createIfMissing: true,
+      readOnly: false,
+      ioMode: ioMode,
+      keepHandleOpen: true,
+    );
+    destBackend._needsDirectorySync = false;
+
+    var renamed = false;
+    try {
+      await copyRangeTo(
+        sourceOffset: offset,
+        length: length,
+        dest: destBackend,
+        destOffset: 0,
+      );
+      await destBackend.flush();
+      await destBackend.close();
+      if (originalMode != null) {
+        PosixFs.chmod(tempPath, originalMode);
+      }
+      await tempFile.rename(destPath);
+      renamed = true;
+      final dir = File(destPath).absolute.parent.path;
+      if (ioMode == .sync) {
+        PosixFs.syncDirectory(dir);
+      } else {
+        await PosixFs.syncDirectoryAsync(dir);
+      }
+      return destPath;
+    } on Object {
+      try {
+        if (!destBackend._closed) {
+          await destBackend.close();
+        }
+      } on Object {
+        // Ignore secondary cleanup error.
+      }
+      if (!renamed) {
+        try {
+          if (tempFile.existsSync()) {
+            tempFile.deleteSync();
+          }
+        } on Object {
+          // Ignore secondary cleanup error.
+        }
+      }
+      rethrow;
+    }
+  }
+
+  @override
   Future<void> reopen() => _ioMutex.synchronized(() async {
     if (_closed) {
       throw StateError('IoStorageBackend ($path) is closed');
     }
     final oldRaf = _raf;
     _knownPos = -1;
+    _closeDarwinSyncFd();
     final mode = readOnly ? FileMode.read : FileMode.append;
     if (ioMode != .async) {
       _raf = keepHandleOpen ? File(path).openSync(mode: mode) : null;
+      if (!readOnly && keepHandleOpen) {
+        _darwinSyncFd = PosixFs.openDarwinSyncFd(resolveReplaceTarget(path));
+      }
       oldRaf?.closeSync();
       return;
     }
     _raf = keepHandleOpen ? await File(path).open(mode: mode) : null;
+    if (!readOnly && keepHandleOpen) {
+      _darwinSyncFd = PosixFs.openDarwinSyncFd(resolveReplaceTarget(path));
+    }
     if (oldRaf != null) {
       await oldRaf.close();
     }
@@ -693,6 +713,7 @@ final class IoStorageBackend
     }
     _closed = true;
     _knownPos = -1;
+    _closeDarwinSyncFd();
     final raf = _raf;
     _raf = null;
     if (raf != null) {
@@ -718,7 +739,7 @@ String resolveReplaceTarget(String path) {
   return path;
 }
 
-/// Reads POSIX permission bits (`st_mode & 0o7777`) of [path], or `null` on
+/// Reads POSIX permission bits (`st_mode & 0o777`) of [path], or `null` on
 /// Windows or when missing.
 @internal
 int? readPermissionBits(String path) {
@@ -730,15 +751,15 @@ int? readPermissionBits(String path) {
     if (stat.type == FileSystemEntityType.notFound) {
       return null;
     }
-    return stat.mode & 0xFFF;
+    return stat.mode & 0x1FF;
   } on Object {
     return null;
   }
 }
 
-/// Deletes `<target>.compact.<pid>.<n>.tmp` files orphaned by a crash during
-/// an earlier compaction. Runs under the exclusive container lock, so no live
-/// compaction can own them.
+/// Deletes `<target>.compact.<pid>.<n>.tmp` files orphaned by a crashed
+/// process whose PID is confirmed dead (`ESRCH` on POSIX, or older than 24h
+/// on Windows). Never touches temp files owned by live processes.
 void _sweepStaleCompactionTemps(String targetPath) {
   try {
     final target = File(targetPath).absolute;
@@ -746,19 +767,32 @@ void _sweepStaleCompactionTemps(String targetPath) {
     final sep = Platform.pathSeparator;
     final base = target.path.substring(target.path.lastIndexOf(sep) + 1);
     final pattern = RegExp(
-      '^${RegExp.escape(base)}\\.compact\\.\\d+\\.\\d+\\.tmp\$',
+      '^${RegExp.escape(base)}\\.compact\\.(\\d+)\\.\\d+\\.tmp\$',
     );
+    final staleCutoff = DateTime.now().subtract(const Duration(hours: 24));
     for (final entity in dir.listSync(followLinks: false)) {
       if (entity is! File) {
         continue;
       }
       final name = entity.path.substring(entity.path.lastIndexOf(sep) + 1);
-      if (pattern.hasMatch(name)) {
-        try {
-          entity.deleteSync();
-        } on Object {
-          // Ignore files we cannot remove.
-        }
+      final match = pattern.firstMatch(name);
+      if (match == null) {
+        continue;
+      }
+      final ownerPid = int.tryParse(match.group(1)!);
+      if (ownerPid == null) {
+        continue;
+      }
+      final canDelete = Platform.isWindows
+          ? entity.statSync().modified.isBefore(staleCutoff)
+          : PosixFs.isProcessDefinitelyDead(ownerPid);
+      if (!canDelete) {
+        continue;
+      }
+      try {
+        entity.deleteSync();
+      } on Object {
+        // Ignore files we cannot remove.
       }
     }
   } on Object {

@@ -50,9 +50,23 @@ concurrency.
   `TwoPhaseGenerationLockStrategy`. Peers never fall into stale-inode or ABA
   generation bugs if a crash happens around `rename()`, and a failure after
   `rename()` reconciles local state from disk (or poisons the handle cleanly).
-- **`COMT`-sealed bit-rot vs. torn tail:** A trailing WAL frame with intact
-  header CRC and `COMT` trailer whose payload CRC fails is now classified as
-  corruption rather than silently truncated.
+- **Power-loss recovery & `<path>.torn.<seq>` quarantine:** A trailing WAL
+  frame with intact header CRC and `COMT` trailer whose payload/metadata CRC
+  fails (indistinguishable on disk between out-of-order power-loss page
+  writeback and bit-rot) is preserved to `<path>.torn.<seq>` (reported in
+  `WalPackStats.quarantinedTailPath` / `quarantinedTornBytes`) before
+  truncating so writable opens still recover after power loss without silently
+  discarding data; intact later frames (including future unsupported frame
+  types) still prevent truncation as mid-WAL corruption.
+- **Short legacy file detection:** Opening or syncing a `< 128`-byte `0.2.x`
+  (`WLPK` v1) container checks magic and version before length so migration
+  code receives `WalPackUnsupportedVersionException` rather than
+  `WalPackCorruptException`.
+- **Superblock strictness & retained-op compaction safety:** `decodeSuperblock`
+  enforces zeroed `reserved0` and `68..123` reserved bytes (when no unknown
+  `compatFlags` are set) plus printable ASCII `appId`, and
+  `compact(retainOpsAfterSeq:)` verifies each retained op's CRC32-C before
+  `atomicReplace`.
 - **Torn tail tracking & truncation:** Repeated `sync()` / `watch()` ticks on
   an untruncated torn tail no longer accumulate `stats.recoveredTornBytes` or
   rescan unchanged bytes; committing a shorter frame over a previously synced
@@ -61,10 +75,13 @@ concurrency.
   when `verifyChecksumOnRead` is enabled; `verifyIntegrity()` reconstructs the
   live chunk map directly from disk (`Base TOC + WAL`) and verifies all op
   payloads and codecs.
-- **POSIX security & durability:** Temp files created during `compact()` and
-  `backupToFile()` are born with `0600` (`O_CREAT | O_EXCL | O_CLOEXEC`) and
-  preservative `chmod` before data is written; macOS/iOS flushes use
-  `fcntl(F_FULLFSYNC)` with `fsync` fallback.
+- **POSIX security & durability:** Temp files created during `compact()`,
+  quarantine, and `backupToFile()` are born with `0600` (`O_CREAT | O_EXCL |
+  O_CLOEXEC`, never following dangling symlinks) and `0o777`-masked `chmod`
+  before data is written; stale `*.compact.<pid>.<n>.tmp` files are swept only
+  after confirming `<pid>` is dead (`ESRCH`); macOS/iOS flushes reuse a
+  companion descriptor and a lazy persistent sync isolate for
+  `fcntl(F_FULLFSYNC)` with zero isolate spawns per commit.
 - **OS lock error classification:** Non-contention `FileSystemException`s
   (`ENOLCK`, `EBADF`, `EOPNOTSUPP`, etc.) fail immediately with
   `WalPackLockException` instead of spinning until `lockTimeout`.

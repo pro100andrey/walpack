@@ -2,7 +2,6 @@ import 'dart:typed_data';
 
 import '../backend/storage_backend.dart';
 import '../codec/chunk_codec.dart';
-import '../format/constants.dart';
 import '../format/limits.dart';
 import '../format/secondary_index.dart';
 import '../format/superblock.dart';
@@ -28,22 +27,9 @@ Future<WalPackVerification> verifyContainerIntegrity({
   var verifiedWalFrames = 0;
 
   final fileLength = await backend.length();
-  if (fileLength < superblockSize) {
-    errors.add(
-      'File shorter than superblock: $fileLength < $superblockSize',
-    );
-    return WalPackVerification(
-      isValid: false,
-      verifiedChunks: 0,
-      verifiedWalFrames: 0,
-      errors: List<String>.unmodifiable(errors),
-    );
-  }
-
   final Superblock sb;
   try {
-    final sbBytes = await backend.readAt(0, superblockSize);
-    sb = decodeSuperblock(sbBytes);
+    sb = await readAndDecodeSuperblock(backend, fileLength);
     if (expectedAppId != null && sb.appId != expectedAppId) {
       errors.add(
         'App ID mismatch: expected "$expectedAppId", found "${sb.appId}"',

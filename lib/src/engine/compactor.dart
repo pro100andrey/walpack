@@ -5,6 +5,7 @@ import 'package:pro_binary/pro_binary.dart';
 
 import '../backend/storage_backend.dart';
 import '../codec/chunk_codec.dart';
+import '../errors.dart';
 import '../format/constants.dart';
 import '../format/secondary_index.dart';
 import '../format/superblock.dart';
@@ -106,18 +107,22 @@ Future<CompactionOutput> compactContainer({
     );
   }
 
-  for (final override in overrides.values) {
-    if (override.codecId == codecIdNone &&
-        override.storedBytes.length > copyPayloadThreshold) {
-      final currentCrc = crc32c(override.storedBytes);
-      if (currentCrc != override.payloadCrc32) {
-        throw StateError(
-          'Payload buffer for chunk "${override.key}" was mutated before '
-          'compaction completed',
-        );
+  void verifyBorrowedOverrides() {
+    for (final override in overrides.values) {
+      if (override.codecId == codecIdNone &&
+          override.storedBytes.length > copyPayloadThreshold) {
+        final currentCrc = crc32c(override.storedBytes);
+        if (currentCrc != override.payloadCrc32) {
+          throw StateError(
+            'Payload buffer for chunk "${override.key}" was mutated before '
+            'compaction completed',
+          );
+        }
       }
     }
   }
+
+  verifyBorrowedOverrides();
 
   // Determine which trailing op frames (if any) should remain in the WAL tail.
   final retainedFramesSource = <WalFrame>[];
@@ -143,6 +148,14 @@ Future<CompactionOutput> compactContainer({
       final stored = op.storedLength == 0
           ? Uint8List(0)
           : await backend.readAt(op.fileOffset, op.storedLength);
+      final computedOpCrc = crc32c(stored);
+      if (computedOpCrc != op.payloadCrc32) {
+        throw WalPackCorruptException(
+          'Retained WAL op in seq ${frame.seq} CRC32-C mismatch during '
+          'compaction: stored=0x${op.payloadCrc32.toRadixString(16)}, '
+          'computed=0x${computedOpCrc.toRadixString(16)}',
+        );
+      }
       pendingOps.add(
         PendingOpWrite(
           opType: op.opType,
@@ -390,6 +403,10 @@ Future<CompactionOutput> compactContainer({
     } finally {
       writerPool.releaseInstance(sbWriter);
     }
+    // Re-check borrowed > 4 KiB override buffers after all async reads/writes
+    // so a mutation across `await` gaps never gets swapped into the snapshot.
+    verifyBorrowedOverrides();
+
     await temp.writeSegmentsAt(0, [sbBytes]);
   }
 

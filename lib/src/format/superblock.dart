@@ -233,7 +233,7 @@ Superblock decodeSuperblock(Uint8List bytes) {
 
   final compatFlags = r.readUint16(.little);
   final incompatFlags = r.readUint16(.little);
-  r.skip(2); // reserved0
+  final reserved0 = r.readUint16(.little);
   final a0 = r.readUint8();
   final a1 = r.readUint8();
   final a2 = r.readUint8();
@@ -281,6 +281,23 @@ Superblock decodeSuperblock(Uint8List bytes) {
   final hasUnknownCompatFlags =
       (compatFlags & ~superblockCompatFlagsKnownMask) != 0;
 
+  if (!hasUnknownCompatFlags) {
+    if (reserved0 != 0) {
+      throw WalPackCorruptException(
+        'Non-zero reserved0 field in superblock: '
+        '0x${reserved0.toRadixString(16)}',
+      );
+    }
+    for (var i = 68; i < superblockCrcOffset; i++) {
+      if (bytes[i] != 0) {
+        throw WalPackCorruptException(
+          'Non-zero reserved byte in superblock at offset $i: '
+          '0x${bytes[i].toRadixString(16)}',
+        );
+      }
+    }
+  }
+
   if (entryCount == 0 && (tocLength != 0 || hasBaseIndex || indexLength != 0)) {
     throw const WalPackCorruptException(
       'Non-zero tocLength or Base Index for empty entryCount',
@@ -324,6 +341,13 @@ Superblock decodeSuperblock(Uint8List bytes) {
   if (a0 == 0 && a1 == 0 && a2 == 0 && a3 == 0) {
     appId = null;
   } else {
+    for (final c in [a0, a1, a2, a3]) {
+      if (c < 0x20 || c > 0x7E) {
+        throw const WalPackCorruptException(
+          'Invalid non-printable ASCII byte in superblock appId',
+        );
+      }
+    }
     appId = String.fromCharCodes([a0, a1, a2, a3]);
   }
 

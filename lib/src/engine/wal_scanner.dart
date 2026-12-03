@@ -26,6 +26,7 @@ final class WalScanResult {
     required this.validEndOffset,
     required this.hadTornTail,
     required this.tornBytes,
+    this.sealedTornSeq,
     this.corruption,
   });
 
@@ -36,16 +37,20 @@ final class WalScanResult {
   /// no frames were found).
   final int validEndOffset;
 
-  /// `true` if a trailing incomplete frame (an interrupted append) was found.
-  ///
-  /// Only bytes that cannot hide any later intact frame and are not a
-  /// `COMT`-sealed frame suffering bit-rot are classified as a torn tail, so
-  /// truncating at [validEndOffset] never discards committed frames.
+  /// `true` if a trailing incomplete frame (or a trailing `COMT`-sealed frame
+  /// with a payload/metadata CRC mismatch and no subsequent intact frame) was
+  /// found.
   final bool hadTornTail;
 
   /// Exact number of torn bytes past [validEndOffset] (`0` unless
   /// [hadTornTail]).
   final int tornBytes;
+
+  /// Non-null when [hadTornTail] was caused by a trailing `COMT`-sealed frame
+  /// failing CRC32-C validation (which may be either out-of-order power-loss
+  /// writeback or bit-rot). Writable opens quarantine these bytes into
+  /// `<path>.torn.<seq>` before truncating so data is never silently lost.
+  final int? sealedTornSeq;
 
   /// Description of WAL damage, or `null` when the WAL is healthy.
   ///
@@ -107,7 +112,11 @@ Future<WalScanResult> scanWalTail({
 
     // A frame that failed validation is a torn tail only if nothing intact
     // follows it; otherwise truncation would destroy committed frames.
-    Future<WalScanResult> damaged(String reason, int searchFrom) async {
+    Future<WalScanResult> damaged(
+      String reason,
+      int searchFrom, {
+      bool sealed = false,
+    }) async {
       final later = await _findLaterFrame(
         backend: backend,
         from: searchFrom,
@@ -115,10 +124,17 @@ Future<WalScanResult> scanWalTail({
         afterSeq: frameSeq,
       );
       if (later == null) {
-        return torn();
+        return WalScanResult(
+          frames: frames,
+          validEndOffset: frameCursor,
+          hadTornTail: true,
+          tornBytes: remaining,
+          sealedTornSeq: sealed ? frameSeq : null,
+        );
       }
+      final laterLabel = later.seq == -1 ? '>2^53' : '${later.seq}';
       return corrupt(
-        '$reason; intact frame seq ${later.seq} follows at offset '
+        '$reason; intact frame seq $laterLabel follows at offset '
         '${later.offset}',
       );
     }
@@ -182,7 +198,11 @@ Future<WalScanResult> scanWalTail({
           return damaged('invalid frame trailer', frameEnd);
         }
         if (crc32c(bodyAndTrailer, 0, payloadLen) != storedPayloadCrc) {
-          return corrupt('payload CRC32-C mismatch in sealed skippable frame');
+          return damaged(
+            'payload CRC32-C mismatch in sealed skippable frame',
+            frameEnd,
+            sealed: true,
+          );
         }
       } else {
         final trailerBytes = await backend.readAt(
@@ -200,7 +220,11 @@ Future<WalScanResult> scanWalTail({
               payloadLen: payloadLen,
               expectedCrc: storedPayloadCrc,
             )) {
-          return corrupt('payload CRC32-C mismatch in sealed skippable frame');
+          return damaged(
+            'payload CRC32-C mismatch in sealed skippable frame',
+            frameEnd,
+            sealed: true,
+          );
         }
       }
 
@@ -236,9 +260,15 @@ Future<WalScanResult> scanWalTail({
         return damaged('invalid frame trailer', frameEnd);
       }
       if (crc32c(bodyAndTrailer, 0, payloadLen) != storedPayloadCrc) {
-        // Header CRC and COMT commit trailer are both intact: this frame was
-        // completely written and suffered bit-rot rather than a torn write.
-        return corrupt('payload CRC32-C mismatch in sealed frame');
+        // Header CRC and COMT commit trailer are both intact, yet payload CRC
+        // failed. If another frame follows, this is mid-WAL corruption; if at
+        // EOF, it may be out-of-order power-loss writeback or bit-rot, so heal
+        // it while flagging `sealedTornSeq` for sidecar quarantine.
+        return damaged(
+          'payload CRC32-C mismatch in sealed frame',
+          frameEnd,
+          sealed: true,
+        );
       }
 
       final indexLen = readUint32Le(bodyAndTrailer);
@@ -258,7 +288,11 @@ Future<WalScanResult> scanWalTail({
         frameMetaPrefixSize + indexLen,
       );
       if (crc32c(metaSlice) != storedMetaCrc) {
-        return corrupt('metadata CRC32-C mismatch');
+        return damaged(
+          'metadata CRC32-C mismatch in sealed frame',
+          frameEnd,
+          sealed: true,
+        );
       }
       final decoded = tryDecodeFrameMetadata(
         metaBytes: metaSlice,
@@ -301,7 +335,11 @@ Future<WalScanResult> scanWalTail({
         indexLen,
       );
       if (crc32c(metaBytes) != storedMetaCrc) {
-        return corrupt('metadata CRC32-C mismatch in sealed frame');
+        return damaged(
+          'metadata CRC32-C mismatch in sealed frame',
+          frameEnd,
+          sealed: true,
+        );
       }
       final decoded = tryDecodeFrameMetadata(
         metaBytes: metaBytes,
@@ -322,7 +360,11 @@ Future<WalScanResult> scanWalTail({
             payloadLen: payloadLen,
             expectedCrc: storedPayloadCrc,
           )) {
-        return corrupt('payload CRC32-C mismatch in sealed frame');
+        return damaged(
+          'payload CRC32-C mismatch in sealed frame',
+          frameEnd,
+          sealed: true,
+        );
       }
       meta = decoded;
     }
@@ -384,12 +426,17 @@ Future<({int offset, int seq})?> _findLaterFrame({
           ? Uint8List.sublistView(window, i, i + frameHeaderSize)
           : await backend.readAt(offset, frameHeaderSize);
       final header = tryParseFrameHeader(headerBytes);
-      if (header != null &&
-          unsupportedFrameHeaderReason(header) == null &&
-          validateFrameHeader(header) == null &&
-          header.seq > afterSeq &&
-          header.seq <= maxSeq) {
-        return (offset: offset, seq: header.seq);
+      if (header != null) {
+        // Count intact headers of future/unsupported frame types and flags too
+        // so an older reader never truncates newer-version frames.
+        final validTxLen =
+            header.frameType != frameTypeTxBatch ||
+            header.payloadLen >= frameMetaPrefixSize;
+        final plausibleSeq =
+            header.seq == -1 || (header.seq > afterSeq && header.seq <= maxSeq);
+        if (validTxLen && plausibleSeq) {
+          return (offset: offset, seq: header.seq);
+        }
       }
     }
     if (take < _resyncWindowBytes) {

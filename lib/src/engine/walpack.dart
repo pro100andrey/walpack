@@ -242,6 +242,9 @@ final class WalPack {
     var loaded = initialLoaded;
     var recoveredTorn = 0;
     var untruncatedTorn = 0;
+    int? untruncatedSealedSeq;
+    var quarantinedBytes = 0;
+    String? quarantinedPath;
 
     if (!options.readOnly && (loaded.scan.hadTornTail || lockGenNeedsSync)) {
       final healed = await healTornTailAndSyncLockGeneration(
@@ -255,14 +258,20 @@ final class WalPack {
       );
       loaded = healed.loaded;
       recoveredTorn = healed.recoveredTornBytes;
+      quarantinedBytes = healed.quarantinedTornBytes;
+      quarantinedPath = healed.quarantinedTailPath;
     } else if (loaded.scan.hadTornTail) {
       untruncatedTorn = loaded.scan.tornBytes;
+      untruncatedSealedSeq = loaded.scan.sealedTornSeq;
     }
 
     final state = ContainerState.fromLoaded(
       loaded,
       recoveredTornBytes: recoveredTorn,
       untruncatedTornBytes: untruncatedTorn,
+      untruncatedSealedTornSeq: untruncatedSealedSeq,
+      quarantinedTornBytes: quarantinedBytes,
+      quarantinedTailPath: quarantinedPath,
     );
 
     return WalPack._(
@@ -505,10 +514,10 @@ final class WalPack {
     return _withReadAccess(() {
       _ensureOpen();
       final meta = _state.chunks[key];
-      if (meta == null) {
+      if (meta == null && !_readsMustRevalidate) {
         return Future<Uint8List?>.value();
       }
-      if (cache != null) {
+      if (meta != null && cache != null) {
         final cached = cache.get(key);
         if (cached != null) {
           return Future<Uint8List?>.value(cached);
@@ -519,6 +528,12 @@ final class WalPack {
         final current = _state.chunks[key];
         if (current == null) {
           return null;
+        }
+        if (cache != null) {
+          final cached = cache.get(key);
+          if (cached != null) {
+            return cached;
+          }
         }
         final raw = await readAndDecodeChunk(
           backend: _backend,
@@ -539,7 +554,7 @@ final class WalPack {
   /// Missing keys are omitted from the returned map. Duplicate keys are
   /// deduplicated automatically.
   Future<Map<String, Uint8List>> readChunks(Iterable<String> keys) =>
-      _withReadAccess(() => _readChunksLocked(keys));
+      _withReadAccess(() => _readSelectedChunksLocked(() => keys));
 
   /// Finds keys starting with [prefix] via binary search and batch-reads their
   /// decoded payloads in a single coalesced pass.
@@ -550,14 +565,11 @@ final class WalPack {
     String prefix, {
     int? limit,
     String? startAfter,
-  }) => _withReadAccess(() {
-    _ensureOpen();
-    final keys = _prefixKeys(prefix, limit: limit, startAfter: startAfter);
-    if (keys.isEmpty) {
-      return Future<Map<String, Uint8List>>.value({});
-    }
-    return _readChunksLocked(keys);
-  });
+  }) => _withReadAccess(
+    () => _readSelectedChunksLocked(
+      () => _prefixKeys(prefix, limit: limit, startAfter: startAfter),
+    ),
+  );
 
   /// Finds keys within `[start, end)` via binary search and batch-reads their
   /// decoded payloads in a single coalesced pass.
@@ -567,20 +579,17 @@ final class WalPack {
     bool includeStart = true,
     bool includeEnd = false,
     int? limit,
-  }) => _withReadAccess(() {
-    _ensureOpen();
-    final keys = _state.sortedKeys.keysInRange(
-      start: start,
-      end: end,
-      includeStart: includeStart,
-      includeEnd: includeEnd,
-      limit: limit,
-    );
-    if (keys.isEmpty) {
-      return Future<Map<String, Uint8List>>.value({});
-    }
-    return _readChunksLocked(keys);
-  });
+  }) => _withReadAccess(
+    () => _readSelectedChunksLocked(
+      () => _state.sortedKeys.keysInRange(
+        start: start,
+        end: end,
+        includeStart: includeStart,
+        includeEnd: includeEnd,
+        limit: limit,
+      ),
+    ),
+  );
 
   /// Queries secondary integer index [indexName] via binary search and
   /// batch-reads matching chunks in a single coalesced pass.
@@ -591,21 +600,18 @@ final class WalPack {
     bool includeMin = true,
     bool includeMax = true,
     int? limit,
-  }) => _withReadAccess(() {
-    _ensureOpen();
-    final keys = _state.indexes.queryInt(
-      indexName,
-      min: min,
-      max: max,
-      includeMin: includeMin,
-      includeMax: includeMax,
-      limit: limit,
-    );
-    if (keys.isEmpty) {
-      return Future<Map<String, Uint8List>>.value({});
-    }
-    return _readChunksLocked(keys);
-  });
+  }) => _withReadAccess(
+    () => _readSelectedChunksLocked(
+      () => _state.indexes.queryInt(
+        indexName,
+        min: min,
+        max: max,
+        includeMin: includeMin,
+        includeMax: includeMax,
+        limit: limit,
+      ),
+    ),
+  );
 
   /// Queries secondary string index [indexName] via binary search and
   /// batch-reads matching chunks in a single coalesced pass.
@@ -617,53 +623,66 @@ final class WalPack {
     bool includeMin = true,
     bool includeMax = true,
     int? limit,
-  }) => _withReadAccess(() {
-    _ensureOpen();
-    final keys = _state.indexes.queryString(
-      indexName,
-      prefix: prefix,
-      min: min,
-      max: max,
-      includeMin: includeMin,
-      includeMax: includeMax,
-      limit: limit,
-    );
-    if (keys.isEmpty) {
-      return Future<Map<String, Uint8List>>.value({});
-    }
-    return _readChunksLocked(keys);
-  });
+  }) => _withReadAccess(
+    () => _readSelectedChunksLocked(
+      () => _state.indexes.queryString(
+        indexName,
+        prefix: prefix,
+        min: min,
+        max: max,
+        includeMin: includeMin,
+        includeMax: includeMax,
+        limit: limit,
+      ),
+    ),
+  );
 
-  Future<Map<String, Uint8List>> _readChunksLocked(
-    Iterable<String> keys,
+  Future<Map<String, Uint8List>> _readSelectedChunksLocked(
+    Iterable<String> Function() selectKeys,
   ) async {
     _ensureOpen();
+    final cache = _readCache;
     final result = <String, Uint8List>{};
     final orderedKeys = <String>[];
     final misses = <ChunkMeta>[];
-    final seen = <String>{};
-    final cache = _readCache;
 
-    for (final key in keys) {
-      if (!seen.add(key)) {
-        continue;
-      }
-      final meta = _state.chunks[key];
-      if (meta == null) {
-        continue;
-      }
-      orderedKeys.add(key);
-      if (cache != null) {
-        final cached = cache.get(key);
-        if (cached != null) {
-          result[key] = cached;
+    void resolve(Iterable<String> keys) {
+      result.clear();
+      orderedKeys.clear();
+      misses.clear();
+      final seen = <String>{};
+      for (final key in keys) {
+        if (!seen.add(key)) {
           continue;
         }
+        final meta = _state.chunks[key];
+        if (meta == null) {
+          continue;
+        }
+        orderedKeys.add(key);
+        if (cache != null) {
+          final cached = cache.get(key);
+          if (cached != null) {
+            result[key] = cached;
+            continue;
+          }
+        }
+        misses.add(meta);
       }
-      misses.add(meta);
     }
 
-    if (misses.isEmpty) {
+    final initialKeys = selectKeys().toList(growable: false);
+    resolve(initialKeys);
+
+    // If every requested key hit cache, serve without acquiring OS locks.
+    // On transient handles, if any key was missing (or the selection was
+    // empty), revalidate under a shared lock so newly added peer keys and
+    // compactions are observed atomically without mixing generations.
+    final needsMissingRevalidation =
+        _readsMustRevalidate &&
+        (initialKeys.isEmpty ||
+            orderedKeys.length < initialKeys.toSet().length);
+    if (misses.isEmpty && !needsMissingRevalidation) {
       return result;
     }
 
@@ -673,19 +692,14 @@ final class WalPack {
         final seq = _state.lastSeq;
         await _revalidateForReadLocked();
         if (gen != _state.superblock.generation || seq != _state.lastSeq) {
-          final current = <ChunkMeta>[];
-          for (final stale in misses) {
-            final meta = _state.chunks[stale.key];
-            if (meta != null) {
-              current.add(meta);
-            } else {
-              orderedKeys.remove(stale.key);
-            }
-          }
-          misses
-            ..clear()
-            ..addAll(current);
+          // State changed (peer append or compaction): re-evaluate selection
+          // and rebuild from the new generation so no stale gen-1 cache hits
+          // are ever mixed with gen-2 reads.
+          resolve(selectKeys());
         }
+      }
+      if (misses.isEmpty) {
+        return;
       }
       await readChunksCoalesced(
         backend: _backend,
@@ -730,10 +744,10 @@ final class WalPack {
     return _withReadAccess(() {
       _ensureOpen();
       final meta = _state.chunks[key];
-      if (meta == null) {
+      if (meta == null && !_readsMustRevalidate) {
         return Future<T?>.value();
       }
-      if (cache != null) {
+      if (meta != null && cache != null) {
         final cached = cache.get(key);
         if (cached != null) {
           return Future<T?>.value(decode(BinaryReader(cached)));
@@ -744,6 +758,12 @@ final class WalPack {
         final current = _state.chunks[key];
         if (current == null) {
           return null;
+        }
+        if (cache != null) {
+          final cached = cache.get(key);
+          if (cached != null) {
+            return decode(BinaryReader(cached));
+          }
         }
         final raw = await readAndDecodeChunk(
           backend: _backend,
@@ -764,7 +784,7 @@ final class WalPack {
       _withReadAccess(() {
         _ensureOpen();
         final meta = _state.chunks[key];
-        if (meta == null) {
+        if (meta == null && !_readsMustRevalidate) {
           return Future<({ChunkMeta meta, Uint8List storedBytes})?>.value();
         }
         return _lockStrategy.withSharedLock(() async {
@@ -907,8 +927,16 @@ final class WalPack {
     void Function(CommitBuilder tx) build, {
     int? expectedSeq,
     bool? flush,
+  }) => _commitInternal(build, expectedSeq: expectedSeq, flush: flush);
+
+  Future<CommitResult> _commitInternal(
+    void Function(CommitBuilder tx) build, {
+    int? expectedSeq,
+    int? expectedGeneration,
+    bool? flush,
   }) => _executeCommit(
     expectedSeq: expectedSeq,
+    expectedGeneration: expectedGeneration,
     flush: flush,
     buildFrame: (nextSeq, offset) {
       final tx = CommitBuilder(
@@ -955,6 +983,7 @@ final class WalPack {
     required int? expectedSeq,
     required bool? flush,
     required EncodedCommitFrame? Function(int nextSeq, int offset) buildFrame,
+    int? expectedGeneration,
   }) => _rwLock.write(() {
     _ensureOpen();
     _ensureWritable();
@@ -997,6 +1026,16 @@ final class WalPack {
         }
       }
 
+      if (expectedGeneration != null &&
+          expectedGeneration != _state.superblock.generation) {
+        return CommitConflict(
+          expectedSeq: expectedSeq ?? _state.lastSeq,
+          actualSeq: _state.lastSeq,
+          missingFrames: const [],
+          wasCompacted: true,
+        );
+      }
+
       if (expectedSeq != null && expectedSeq != _state.lastSeq) {
         final missing = expectedSeq >= _state.superblock.baseSeq
             ? _state.walFrames.where((f) => f.seq > expectedSeq).toList()
@@ -1037,11 +1076,16 @@ final class WalPack {
         );
       }
 
+      await _quarantinePendingSealedTailLocked();
+
       final newEndOffset = _state.walEndOffset + encoded.totalBytes;
       final hadUntruncatedTorn =
           _state.untruncatedTornBytes > 0 || _needsTailTruncate;
       try {
         await _backend.writeSegmentsAt(_state.walEndOffset, encoded.segments);
+        // Re-verify borrowed > 4 KiB buffers after async write so mutation
+        // across `await` gaps is caught and rolled back before flush.
+        encoded.verifyBorrowedPayloads?.call();
         if (hadUntruncatedTorn) {
           final currentLen = await _backend.length();
           if (currentLen > newEndOffset) {
@@ -1062,6 +1106,7 @@ final class WalPack {
           if (_state.untruncatedTornBytes > 0) {
             _state.recoveredTornBytes += _state.untruncatedTornBytes;
             _state.untruncatedTornBytes = 0;
+            _state.untruncatedSealedTornSeq = null;
             _knownTornTailOffset = null;
             _knownTornTailFileLength = null;
           }
@@ -1074,6 +1119,7 @@ final class WalPack {
       if (_state.untruncatedTornBytes > 0) {
         _state.recoveredTornBytes += _state.untruncatedTornBytes;
         _state.untruncatedTornBytes = 0;
+        _state.untruncatedSealedTornSeq = null;
         _knownTornTailOffset = null;
         _knownTornTailFileLength = null;
       }
@@ -1333,10 +1379,12 @@ final class WalPack {
         await sync();
       }
       final seq = _state.lastSeq;
+      final gen = _state.superblock.generation;
       final value = await read();
-      final result = await commit(
+      final result = await _commitInternal(
         (tx) => write(tx, value),
         expectedSeq: seq,
+        expectedGeneration: gen,
         flush: flush,
       );
       if (result is! CommitConflict) {
@@ -1396,6 +1444,7 @@ final class WalPack {
   /// `WalPack.inMemory(initialBytes: ...)`, downloads, or Web persistence
   /// (IndexedDB / OPFS).
   Future<Uint8List> exportBytes() async {
+    _ensureOpen();
     final memory = MemoryStorageBackend(
       initialCapacity: _state.walEndOffset < superblockSize
           ? superblockSize
@@ -1452,7 +1501,14 @@ final class WalPack {
     void stop() => timer?.cancel();
 
     controller = StreamController<SyncResult>(
-      onListen: start,
+      onListen: () {
+        if (_closed) {
+          unawaited(controller.close());
+          return;
+        }
+        _watchers[controller] = stop;
+        start();
+      },
       onPause: stop,
       onResume: start,
       onCancel: () {
@@ -1460,7 +1516,6 @@ final class WalPack {
         _watchers.remove(controller);
       },
     );
-    _watchers[controller] = stop;
     return controller.stream;
   }
 
@@ -1673,9 +1728,7 @@ final class WalPack {
 
     var fileLength = await _backend.length();
     if (fileLength < superblockSize) {
-      throw WalPackCorruptException(
-        'Container shorter than superblock during sync ($fileLength bytes)',
-      );
+      await readAndDecodeSuperblock(_backend, fileLength, context: 'sync');
     }
 
     if (fileLength < _state.walEndOffset && !needSuperblockCheck) {
@@ -1684,16 +1737,17 @@ final class WalPack {
         await _backend.reopen();
         fileLength = await _backend.length();
         if (fileLength < superblockSize) {
-          throw WalPackCorruptException(
-            'Container shorter than superblock during sync ($fileLength bytes)',
-          );
+          await readAndDecodeSuperblock(_backend, fileLength, context: 'sync');
         }
       }
     }
 
     if (needSuperblockCheck) {
-      final sbBytes = await _backend.readAt(0, superblockSize);
-      final diskSb = decodeSuperblock(sbBytes);
+      final diskSb = await readAndDecodeSuperblock(
+        _backend,
+        fileLength,
+        context: 'sync',
+      );
       if (diskSb.generation != _state.superblock.generation) {
         final reloaded = await loadFullFromBackend(
           backend: _backend,
@@ -1727,6 +1781,7 @@ final class WalPack {
     }
     if (fileLength == _state.walEndOffset) {
       _state.untruncatedTornBytes = 0;
+      _state.untruncatedSealedTornSeq = null;
       _knownTornTailOffset = null;
       _knownTornTailFileLength = null;
       return SyncUpToDate(seq: _state.lastSeq);
@@ -1761,6 +1816,7 @@ final class WalPack {
     }
 
     _state.untruncatedTornBytes = scan.tornBytes;
+    _state.untruncatedSealedTornSeq = scan.sealedTornSeq;
     if (scan.hadTornTail) {
       _knownTornTailOffset = scan.validEndOffset;
       _knownTornTailFileLength = fileLength;
@@ -1787,10 +1843,30 @@ final class WalPack {
     return result;
   }
 
+  Future<void> _quarantinePendingSealedTailLocked() async {
+    final sealedSeq = _state.untruncatedSealedTornSeq;
+    if (sealedSeq == null || _state.untruncatedTornBytes <= 0) {
+      return;
+    }
+    if (_backend case final QuarantineStorageBackend qBackend) {
+      final path = await qBackend.quarantineTornTail(
+        offset: _state.walEndOffset,
+        length: _state.untruncatedTornBytes,
+        seq: sealedSeq,
+      );
+      if (path != null) {
+        _state.quarantinedTornBytes += _state.untruncatedTornBytes;
+        _state.quarantinedTailPath = path;
+      }
+    }
+    _state.untruncatedSealedTornSeq = null;
+  }
+
   Future<void> _compactLocked({
     void Function(CompactBuilder builder)? rewrite,
     int? retainOpsAfterSeq,
   }) async {
+    await _quarantinePendingSealedTailLocked();
     final currentGen = _state.superblock.generation;
     final nextGen = currentGen + 1;
     var beforeSwapReached = false;

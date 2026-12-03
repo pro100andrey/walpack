@@ -204,6 +204,7 @@ final class EncodedCommitFrame {
     required this.segments,
     required this.totalBytes,
     required this.frame,
+    this.verifyBorrowedPayloads,
   });
 
   /// Ordered byte segments ready for vectored write (`writeView` zero-copy).
@@ -214,6 +215,11 @@ final class EncodedCommitFrame {
 
   /// Index representation of the written frame (with exact file offsets).
   final WalFrame frame;
+
+  /// Optional post-write guard that re-verifies CRC32-C of any borrowed
+  /// `> 4 KiB` uncompressed payloads so mutations during an async write are
+  /// caught and rolled back before `flush()`.
+  final void Function()? verifyBorrowedPayloads;
 }
 
 /// Parsed 24-byte WAL frame header.
@@ -486,6 +492,8 @@ EncodedCommitFrame buildCommitFrameSegments({
         crc32cCombine(crc32cFinalize(crcAcc), metaCrc32, metaBytes.length) ^
         0xFFFFFFFF;
 
+    final borrowedOps = <PendingOpWrite>[];
+    final borrowedPuts = <PendingChunkPut>[];
     frameWriter.writeView(metaBytes);
     for (final op in ops) {
       if (op.storedBytes.isNotEmpty) {
@@ -498,6 +506,7 @@ EncodedCommitFrame buildCommitFrameSegments({
               'commit completed',
             );
           }
+          borrowedOps.add(op);
         }
         crcAcc =
             crc32cCombine(
@@ -520,6 +529,7 @@ EncodedCommitFrame buildCommitFrameSegments({
               'putChunk() before commit completed',
             );
           }
+          borrowedPuts.add(put);
         }
         crcAcc =
             crc32cCombine(
@@ -543,9 +553,31 @@ EncodedCommitFrame buildCommitFrameSegments({
     final totalFrameBytes = frameHeaderSize + payloadLen + frameTrailerSize;
     final segments = frameWriter.takeChunks();
 
+    void Function()? verifyBorrowed;
+    if (borrowedOps.isNotEmpty || borrowedPuts.isNotEmpty) {
+      verifyBorrowed = () {
+        for (final op in borrowedOps) {
+          if (crc32c(op.storedBytes) != op.payloadCrc32) {
+            throw StateError(
+              'Operation payload buffer was mutated during commit write',
+            );
+          }
+        }
+        for (final put in borrowedPuts) {
+          if (crc32c(put.storedBytes) != put.payloadCrc32) {
+            throw StateError(
+              'Payload buffer for chunk "${put.key}" was mutated during '
+              'commit write',
+            );
+          }
+        }
+      };
+    }
+
     return EncodedCommitFrame(
       segments: segments,
       totalBytes: totalFrameBytes,
+      verifyBorrowedPayloads: verifyBorrowed,
       frame: WalFrame(
         seq: seq,
         fileOffset: fileOffset,
@@ -694,6 +726,15 @@ EncodedCommitFrame buildSingleOpFrameBytes({
     return EncodedCommitFrame(
       segments: segments,
       totalBytes: totalFrameBytes,
+      verifyBorrowedPayloads: !useCopy && codecId == codecIdNone
+          ? () {
+              if (crc32c(storedBytes) != opCrc) {
+                throw StateError(
+                  'Operation payload buffer was mutated during commit write',
+                );
+              }
+            }
+          : null,
       frame: WalFrame(
         seq: seq,
         fileOffset: fileOffset,

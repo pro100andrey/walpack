@@ -79,6 +79,25 @@ Future<void> initializeEmptyContainer({
   }
 }
 
+/// Reads and decodes the superblock at offset `0`, checking magic and format
+/// version BEFORE rejecting files shorter than [superblockSize] so legacy
+/// (e.g. 64-byte `WLPK` v1) containers surface
+/// [WalPackUnsupportedVersionException] instead of [WalPackCorruptException].
+Future<Superblock> readAndDecodeSuperblock(
+  StorageBackend backend,
+  int fileLength, {
+  String context = 'container',
+}) async {
+  if (fileLength < 6) {
+    throw WalPackCorruptException(
+      'Truncated $context: expected >= $superblockSize bytes, got $fileLength',
+    );
+  }
+  final readLen = fileLength < superblockSize ? fileLength : superblockSize;
+  final sbBytes = await backend.readAt(0, readLen);
+  return decodeSuperblock(sbBytes);
+}
+
 /// Loads and validates the Superblock, Base TOC, optional Base Index, and WAL
 /// tail from [backend].
 Future<LoadedContainer> loadFullFromBackend({
@@ -89,15 +108,7 @@ Future<LoadedContainer> loadFullFromBackend({
   required WalPackLimits limits,
 }) async {
   final fileLength = await backend.length();
-  if (fileLength < superblockSize) {
-    throw WalPackCorruptException(
-      'Truncated container: expected >= $superblockSize bytes, '
-      'got $fileLength',
-    );
-  }
-
-  final sbBytes = await backend.readAt(0, superblockSize);
-  final sb = decodeSuperblock(sbBytes);
+  final sb = await readAndDecodeSuperblock(backend, fileLength);
   if (expectedAppId != null && sb.appId != expectedAppId) {
     throw WalPackAppIdMismatchException(expectedAppId, sb.appId);
   }
@@ -230,9 +241,18 @@ bool lockGenerationNeedsSync(LockStrategy lockStrategy, int generation) {
   return false;
 }
 
-/// Acquires an exclusive lock to truncate any torn WAL tail and/or synchronize
-/// the lock file's generation state with the container's superblock.
-Future<({LoadedContainer loaded, int recoveredTornBytes})>
+/// Acquires an exclusive lock to truncate any torn WAL tail (quarantining a
+/// `COMT`-sealed CRC-invalid tail into `<path>.torn.<seq>` first) and/or
+/// synchronize the lock file's generation state with the container's
+/// superblock.
+Future<
+  ({
+    LoadedContainer loaded,
+    int recoveredTornBytes,
+    int quarantinedTornBytes,
+    String? quarantinedTailPath,
+  })
+>
 healTornTailAndSyncLockGeneration({
   required StorageBackend backend,
   required LockStrategy lockStrategy,
@@ -254,8 +274,22 @@ healTornTailAndSyncLockGeneration({
     limits: limits,
   );
   final recovered = recheck.scan.tornBytes;
+  var quarantinedBytes = 0;
+  String? quarantinedPath;
   var active = recheck;
   if (recheck.scan.hadTornTail && recheck.scan.validEndOffset < latestLen) {
+    if (recheck.scan.sealedTornSeq case final sealedSeq?) {
+      if (backend case final QuarantineStorageBackend qBackend) {
+        quarantinedPath = await qBackend.quarantineTornTail(
+          offset: recheck.scan.validEndOffset,
+          length: recheck.scan.tornBytes,
+          seq: sealedSeq,
+        );
+        if (quarantinedPath != null) {
+          quarantinedBytes = recheck.scan.tornBytes;
+        }
+      }
+    }
     await backend.truncate(recheck.scan.validEndOffset);
     await backend.flush();
     active = await loadFullFromBackend(
@@ -271,5 +305,10 @@ healTornTailAndSyncLockGeneration({
       genLock.writeGenerationSync(active.superblock.generation);
     }
   }
-  return (loaded: active, recoveredTornBytes: recovered);
+  return (
+    loaded: active,
+    recoveredTornBytes: recovered,
+    quarantinedTornBytes: quarantinedBytes,
+    quarantinedTailPath: quarantinedPath,
+  );
 });

@@ -227,6 +227,8 @@ final class WalPackStats {
     required this.walChunkCount,
     required this.walFrameCount,
     required this.recoveredTornBytes,
+    this.quarantinedTornBytes = 0,
+    this.quarantinedTailPath,
   });
 
   /// Current compaction generation (`>= 1`).
@@ -259,12 +261,21 @@ final class WalPackStats {
   /// Total incomplete/torn WAL tail bytes discarded during open or sync.
   final int recoveredTornBytes;
 
+  /// Total bytes from `COMT`-sealed but CRC-invalid trailing frames preserved
+  /// into a quarantine sidecar file (`<path>.torn.<seq>`) before truncation.
+  final int quarantinedTornBytes;
+
+  /// Path or backend identifier of the most recent quarantined torn tail
+  /// artifact (`<path>.torn.<seq>`), or `null` if none was created.
+  final String? quarantinedTailPath;
+
   @override
   String toString() =>
       'WalPackStats(gen: $generation, baseSeq: $baseSeq, lastSeq: $lastSeq, '
       'totalBytes: $totalBytes, walBytes: $walBytes, '
       'chunks: $chunkCount, walFrames: $walFrameCount, '
-      'recoveredTornBytes: $recoveredTornBytes)';
+      'recoveredTornBytes: $recoveredTornBytes, '
+      'quarantinedTornBytes: $quarantinedTornBytes)';
 }
 
 /// Result of a full structural and checksum verification pass via

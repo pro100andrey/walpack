@@ -88,6 +88,22 @@ abstract interface class AtomicSwapLifecycleBackend implements StorageBackend {
   });
 }
 
+/// Optional capability for backends that can preserve a truncated,
+/// `COMT`-sealed tail frame into a sidecar quarantine artifact
+/// (`<path>.torn.<seq>`) before healing the container so data is never
+/// silently lost when distinguishing out-of-order power-loss writeback from
+/// bit-rot is impossible.
+abstract interface class QuarantineStorageBackend implements StorageBackend {
+  /// Copies `[offset, offset + length)` into a durable quarantine artifact for
+  /// [seq] before the caller truncates the tail, returning the artifact path
+  /// or identifier (or `null` if nothing was saved).
+  Future<String?> quarantineTornTail({
+    required int offset,
+    required int length,
+    required int seq,
+  });
+}
+
 /// Inter-process / inter-handle concurrency locking abstraction.
 ///
 /// Note that [withSharedLock] and [withExclusiveLock] may be called

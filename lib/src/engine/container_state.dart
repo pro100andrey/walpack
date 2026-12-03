@@ -29,6 +29,9 @@ final class ContainerState {
     LoadedContainer loaded, {
     required this.recoveredTornBytes,
     required this.untruncatedTornBytes,
+    this.untruncatedSealedTornSeq,
+    this.quarantinedTornBytes = 0,
+    this.quarantinedTailPath,
   }) : superblock = loaded.superblock,
        chunks = loaded.chunks,
        sortedKeys = loaded.sortedKeys,
@@ -70,6 +73,16 @@ final class ContainerState {
   /// Currently observed (not yet truncated) torn tail bytes at EOF.
   int untruncatedTornBytes;
 
+  /// Sequence number of an untruncated `COMT`-sealed CRC-invalid tail frame
+  /// pending quarantine before truncation, or `null`.
+  int? untruncatedSealedTornSeq;
+
+  /// Total bytes preserved into quarantine sidecar files before truncation.
+  int quarantinedTornBytes;
+
+  /// Path or identifier of the latest quarantined tail file, or `null`.
+  String? quarantinedTailPath;
+
   /// Mid-WAL / sealed-frame corruption description (read-only salvage mode).
   String? walCorruption;
 
@@ -89,8 +102,10 @@ final class ContainerState {
     if (accumulateRecoveredTorn) {
       recoveredTornBytes += reloaded.scan.tornBytes;
       untruncatedTornBytes = 0;
+      untruncatedSealedTornSeq = null;
     } else {
       untruncatedTornBytes = reloaded.scan.tornBytes;
+      untruncatedSealedTornSeq = reloaded.scan.sealedTornSeq;
     }
     walCorruption = reloaded.scan.corruption;
     recountWalChunks();
@@ -105,7 +120,11 @@ final class ContainerState {
     walFrames = output.walFrames;
     walEndOffset = output.walEndOffset;
     lastSeq = walFrames.isEmpty ? superblock.baseSeq : walFrames.last.seq;
-    untruncatedTornBytes = 0;
+    if (untruncatedTornBytes > 0) {
+      recoveredTornBytes += untruncatedTornBytes;
+      untruncatedTornBytes = 0;
+    }
+    untruncatedSealedTornSeq = null;
     walCorruption = null;
     recountWalChunks();
   }
@@ -164,5 +183,7 @@ final class ContainerState {
     walChunkCount: walChunkCount,
     walFrameCount: walFrames.length,
     recoveredTornBytes: recoveredTornBytes + untruncatedTornBytes,
+    quarantinedTornBytes: quarantinedTornBytes,
+    quarantinedTailPath: quarantinedTailPath,
   );
 }

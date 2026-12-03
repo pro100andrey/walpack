@@ -35,6 +35,9 @@ final class SharedMemoryStorage {
   /// Current container bytes.
   Uint8List toBytes() => _memory.toBytes();
 
+  /// Quarantined tail frames saved before healing, keyed by `seq`.
+  Map<int, Uint8List> get quarantinedTails => _memory.quarantinedTails;
+
   /// Opens a new backend view; each `WalPack` handle needs its own.
   StorageBackend openBackend() => _SharedMemoryBackend(_memory);
 
@@ -54,7 +57,8 @@ final class _SharedMemoryBackend
     implements
         FastCopyStorageBackend,
         TransientHandleStorageBackend,
-        AtomicSwapLifecycleBackend {
+        AtomicSwapLifecycleBackend,
+        QuarantineStorageBackend {
   _SharedMemoryBackend(this._inner);
 
   final MemoryStorageBackend _inner;
@@ -135,6 +139,16 @@ final class _SharedMemoryBackend
       dest: dest,
       destOffset: destOffset,
     );
+  }
+
+  @override
+  Future<String?> quarantineTornTail({
+    required int offset,
+    required int length,
+    required int seq,
+  }) {
+    _ensureOpen();
+    return _inner.quarantineTornTail(offset: offset, length: length, seq: seq);
   }
 
   @override
