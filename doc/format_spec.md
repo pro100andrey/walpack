@@ -180,7 +180,7 @@ If a writer crashes between writing `[G, G+1]` and completing `rename()` / updat
 | --- | --- | --- |
 | `maxTocBytes` | `64 MiB` (`67,108,864`) | Superblock open, `compact()`, `sync()`, `verifyIntegrity()` |
 | `maxEntryCount` | `1,000,000` | `commit()`, `compact()`, Superblock open, `decodeToc`, `decodeBaseIndex`, `verifyIntegrity()` |
-| `maxFramePayloadBytes` | `256 MiB` (`268,435,456`) | `commit()`, `appendOp()`, WAL frame scanning (`scanWalTail`) |
+| `maxFramePayloadBytes` | `257 MiB` (`269,484,032`; 1 MiB of metadata headroom above `maxChunkRawBytes`) | `CommitBuilder` / `putChunk` / `appendOp` (an entry that cannot fit alone in a frame is rejected when queued), `commit()`, WAL frame scanning (`scanWalTail`) |
 | `maxChunkRawBytes` | `256 MiB` (`268,435,456`) | `CommitBuilder`, `CompactBuilder`, `appendOp`, TOC/WAL decode, reads |
 | `maxKeyLength` | `4,096` UTF-16 units | `readBoundedVarString`, `CommitBuilder`, `CompactBuilder`, `decodeBaseIndex` |
 | `maxIndexHeaderBytes` | `16 MiB` (`16,777,216`) | `commit()`, `appendOp()`, WAL frame metadata `indexLen` bounds check |

@@ -79,15 +79,42 @@ concurrency.
   quarantine, and `backupToFile()` are born with `0600` (`O_CREAT | O_EXCL |
   O_CLOEXEC`, never following dangling symlinks) and `0o777`-masked `chmod`
   before data is written; stale `*.compact.<pid>.<n>.tmp` files are swept only
-  after confirming `<pid>` is dead (`ESRCH`); macOS/iOS flushes reuse a
-  companion descriptor and a lazy persistent sync isolate for
-  `fcntl(F_FULLFSYNC)` with zero isolate spawns per commit.
+  after confirming `<pid>` is dead (`ESRCH`) AND the file has not been written
+  for 10 minutes (a peer in another PID namespace or on another NFS host can
+  look dead while still compacting); macOS/iOS flushes reuse a companion
+  descriptor and a lazy persistent sync isolate for `fcntl(F_FULLFSYNC)` with
+  zero isolate spawns per commit. A failed spawn is retried and a sync isolate
+  that dies is replaced, with any request in flight re-run on the calling
+  isolate instead of hanging `flush()` / `compact()`.
 - **OS lock error classification:** Non-contention `FileSystemException`s
   (`ENOLCK`, `EBADF`, `EOPNOTSUPP`, etc.) fail immediately with
   `WalPackLockException` instead of spinning until `lockTimeout`.
 - **LZ4 pre-allocation guard:** `Lz4BlockCodec.decode` rejects inputs whose
   claimed `expectedRawLength` exceeds the theoretical LZ4 expansion bound
   (`src.length * 255`) before allocating.
+- **Entries that can never fit a WAL frame:** A put or op whose stored payload
+  plus its own frame metadata exceeds `maxFramePayloadBytes` (or whose
+  metadata exceeds `maxIndexHeaderBytes`) is rejected with `ArgumentError`
+  naming the entry when it is queued, instead of failing at frame build with
+  "split the transaction". The default `maxFramePayloadBytes` is now 257 MiB
+  so a chunk or op of exactly `maxChunkRawBytes` (256 MiB) stored uncompressed
+  still fits. `compact(rewrite:)` overrides are not bound by the frame limit.
+- **Duplicate TOC keys:** `decodeToc` now rejects a repeated key that is also
+  the first out-of-order key (e.g. `a, b, a`), which previously slipped
+  through the unsorted-TOC fallback.
+- **Transient-handle cache hits:** `readChunk()` / `readChunkWith()` on
+  transient-handle backends (Windows default `keepHandleOpen: false`) no
+  longer serve a cached value before revalidating against a peer compaction.
+- **Sealed builders:** `putBlobIfAbsent`, `putChunkWith`, `appendOpWith`, and
+  `CompactBuilder.putChunkWith` throw `StateError` after the callback returned
+  before checking keys or running `encode` (previously `putBlobIfAbsent`
+  returned `false` for an existing key and the `*With` variants ran `encode`
+  first).
+- **Frame `seq >= 2^63` on the VM:** A CRC-valid header whose `seq` reads
+  back negative is reported as corrupt instead of as "exceeds JavaScript
+  53-bit range" (`WalPackUnsupportedException`).
+- **Corrupt read-only tails:** A read-only handle stopped at mid-WAL
+  corruption no longer rescans the rest of the file on every `watch()` tick.
 
 ### API, Concurrency & Performance
 

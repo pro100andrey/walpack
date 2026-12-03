@@ -265,6 +265,17 @@ final class WalPack {
       untruncatedSealedSeq = loaded.scan.sealedTornSeq;
     }
 
+    // Cache an unreadable tail so `watch()` does not rescan it every tick.
+    int? knownTailOffset;
+    int? knownTailFileLength;
+    if (untruncatedTorn > 0) {
+      knownTailOffset = loaded.scan.validEndOffset;
+      knownTailFileLength = loaded.scan.validEndOffset + untruncatedTorn;
+    } else if (loaded.scan.corruption != null) {
+      knownTailOffset = loaded.scan.validEndOffset;
+      knownTailFileLength = await backend.length();
+    }
+
     final state = ContainerState.fromLoaded(
       loaded,
       recoveredTornBytes: recoveredTorn,
@@ -281,12 +292,8 @@ final class WalPack {
       codecs: codecs,
       writerPool: writerPool,
       state: state,
-      knownTornTailOffset: untruncatedTorn > 0
-          ? loaded.scan.validEndOffset
-          : null,
-      knownTornTailFileLength: untruncatedTorn > 0
-          ? loaded.scan.validEndOffset + untruncatedTorn
-          : null,
+      knownTornTailOffset: knownTailOffset,
+      knownTornTailFileLength: knownTailFileLength,
     );
   }
 
@@ -307,8 +314,9 @@ final class WalPack {
   /// while a two-phase compaction swap is pending).
   int? _observedLockGeneration;
 
-  /// Cached torn-tail geometry so `watch()` skips rescanning an unchanged
-  /// untruncated tail.
+  /// Cached geometry of an unreadable tail (an untruncated torn tail, or the
+  /// mid-WAL corruption a read-only handle stopped at) so `watch()` skips
+  /// rescanning it while the file is unchanged.
   int? _knownTornTailOffset;
   int? _knownTornTailFileLength;
 
@@ -517,7 +525,9 @@ final class WalPack {
       if (meta == null && !_readsMustRevalidate) {
         return Future<Uint8List?>.value();
       }
-      if (meta != null && cache != null) {
+      // Transient-handle backends must revalidate first: a peer compaction
+      // may have rewritten [key] since it was cached.
+      if (meta != null && cache != null && !_readsMustRevalidate) {
         final cached = cache.get(key);
         if (cached != null) {
           return Future<Uint8List?>.value(cached);
@@ -747,7 +757,8 @@ final class WalPack {
       if (meta == null && !_readsMustRevalidate) {
         return Future<T?>.value();
       }
-      if (meta != null && cache != null) {
+      // Transient-handle backends must revalidate first (see [readChunk]).
+      if (meta != null && cache != null && !_readsMustRevalidate) {
         final cached = cache.get(key);
         if (cached != null) {
           return Future<T?>.value(decode(BinaryReader(cached)));
@@ -1757,12 +1768,17 @@ final class WalPack {
           limits: _options.limits,
         );
         _state.replaceFromLoaded(reloaded);
-        _knownTornTailOffset = reloaded.scan.hadTornTail
-            ? reloaded.scan.validEndOffset
+        final reloadedScan = reloaded.scan;
+        final unreadableTail =
+            reloadedScan.hadTornTail || reloadedScan.corruption != null;
+        _knownTornTailOffset = unreadableTail
+            ? reloadedScan.validEndOffset
             : null;
-        _knownTornTailFileLength = reloaded.scan.hadTornTail
-            ? reloaded.scan.validEndOffset + reloaded.scan.tornBytes
-            : null;
+        _knownTornTailFileLength = !unreadableTail
+            ? null
+            : reloadedScan.hadTornTail
+            ? reloadedScan.validEndOffset + reloadedScan.tornBytes
+            : fileLength;
         _readCache?.clear();
         final result = SyncCompacted(
           generation: _state.superblock.generation,
@@ -1817,7 +1833,7 @@ final class WalPack {
 
     _state.untruncatedTornBytes = scan.tornBytes;
     _state.untruncatedSealedTornSeq = scan.sealedTornSeq;
-    if (scan.hadTornTail) {
+    if (scan.hadTornTail || scan.corruption != null) {
       _knownTornTailOffset = scan.validEndOffset;
       _knownTornTailFileLength = fileLength;
     } else {

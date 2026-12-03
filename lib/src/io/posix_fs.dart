@@ -4,6 +4,8 @@ import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
 
+import 'package:meta/meta.dart';
+
 typedef _OpenDart = int Function(Pointer<Uint8> path, int flags, int mode);
 typedef _PathIntDart = int Function(Pointer<Uint8> path, int value);
 typedef _FdNative = Int32 Function(Int32 fd);
@@ -55,7 +57,7 @@ final class PosixFs {
   );
 
   static final PosixFs? _instance = _load();
-  static Future<SendPort>? _syncWorkerPort;
+  static Future<_SyncWorker>? _syncWorker;
 
   final _OpenDart _open;
   final _FdDart _fsync;
@@ -143,16 +145,42 @@ final class PosixFs {
   /// Lazily spawns one persistent helper isolate for non-blocking `fsync` /
   /// `F_FULLFSYNC` calls. Uses per-request `RawReceivePort`s on the caller
   /// isolate so no port stays open when idle (never blocking process exit).
-  static Future<SendPort> _getSyncWorker() =>
-      _syncWorkerPort ??= _spawnWorker();
+  ///
+  /// A failed spawn is not cached (the next call retries), and a worker that
+  /// has exited is replaced by a fresh one.
+  static Future<_SyncWorker> _getSyncWorker() async {
+    final existing = _syncWorker;
+    if (existing != null) {
+      try {
+        final worker = await existing;
+        if (!worker.exited) {
+          return worker;
+        }
+      } on Object {
+        // Spawn failed earlier: retry below.
+      }
+      if (identical(_syncWorker, existing)) {
+        _syncWorker = null;
+      }
+    }
+    return _syncWorker ??= _spawnWorker();
+  }
 
-  static Future<SendPort> _spawnWorker() async {
-    final ready = Completer<SendPort>();
-    final port = RawReceivePort();
-    void onReady(Object? message) {
-      port.close();
+  static Future<_SyncWorker> _spawnWorker() async {
+    final ready = Completer<_SyncWorker>();
+    final handshake = RawReceivePort();
+    // Watches for the worker's exit without keeping this isolate alive.
+    final exitPort = RawReceivePort()..keepIsolateAlive = false;
+    _SyncWorker? worker;
+
+    void onHandshake(Object? message) {
+      handshake.close();
+      if (ready.isCompleted) {
+        return;
+      }
       if (message is SendPort) {
-        ready.complete(message);
+        final started = worker = _SyncWorker(message);
+        ready.complete(started);
       } else {
         ready.completeError(
           StateError('Unexpected sync worker handshake: $message'),
@@ -160,9 +188,45 @@ final class PosixFs {
       }
     }
 
-    port.handler = onReady;
-    await Isolate.spawn(_syncWorkerMain, port.sendPort);
-    return ready.future;
+    void onExit(Object? _) {
+      exitPort.close();
+      handshake.close();
+      if (!ready.isCompleted) {
+        ready.completeError(StateError('Sync worker exited during startup'));
+      }
+      worker?._markExited();
+    }
+
+    handshake.handler = onHandshake;
+    exitPort.handler = onExit;
+
+    final Isolate isolate;
+    try {
+      isolate = await Isolate.spawn(
+        _syncWorkerMain,
+        handshake.sendPort,
+        onExit: exitPort.sendPort,
+      );
+    } on Object {
+      handshake.close();
+      exitPort.close();
+      rethrow;
+    }
+    return (await ready.future)..isolate = isolate;
+  }
+
+  /// Kills the background sync isolate (if running) to exercise recovery.
+  @visibleForTesting
+  static Future<void> debugKillSyncWorker() async {
+    final current = _syncWorker;
+    if (current == null) {
+      return;
+    }
+    try {
+      (await current).isolate?.kill(priority: Isolate.immediate);
+    } on Object {
+      // No live worker to kill.
+    }
   }
 
   static void _syncWorkerMain(SendPort initReply) {
@@ -188,20 +252,46 @@ final class PosixFs {
   }
 
   static Future<void> _sendToSyncWorker(Object payload) async {
+    final _SyncWorker worker;
     try {
-      final worker = await _getSyncWorker();
-      final done = Completer<void>();
-      final reply = RawReceivePort();
-      reply.handler = (_) {
-        reply.close();
-        if (!done.isCompleted) {
-          done.complete();
-        }
-      };
-      worker.send(<Object>[reply.sendPort, payload]);
+      worker = await _getSyncWorker();
+    } on Object {
+      // No helper isolate available: sync on this isolate rather than
+      // silently skipping durability.
+      _syncInline(payload);
+      return;
+    }
+    // Checked synchronously before registering, so an exit observed later
+    // always fails this request instead of leaving it waiting forever.
+    if (worker.exited) {
+      _syncInline(payload);
+      return;
+    }
+    final done = Completer<void>();
+    final reply = RawReceivePort();
+    reply.handler = (_) {
+      reply.close();
+      worker._pending.remove(done);
+      if (!done.isCompleted) {
+        done.complete();
+      }
+    };
+    worker._pending.add(done);
+    worker.port.send(<Object>[reply.sendPort, payload]);
+    try {
       await done.future;
     } on Object {
-      // Best-effort durability hint.
+      // The worker exited before answering; the sync may never have run.
+      reply.close();
+      _syncInline(payload);
+    }
+  }
+
+  static void _syncInline(Object payload) {
+    if (payload is int) {
+      syncFd(payload);
+    } else if (payload is String) {
+      syncDirectory(payload);
     }
   }
 
@@ -417,6 +507,34 @@ final class PosixFs {
       fs._withCString(path, (cPath) => fs._chmod(cPath, mode & 0x1FF));
     } on Object {
       // Best-effort permission preservation.
+    }
+  }
+}
+
+/// Handle to the background sync isolate and its outstanding requests.
+final class _SyncWorker {
+  _SyncWorker(this.port);
+
+  final SendPort port;
+  final Set<Completer<void>> _pending = {};
+
+  /// The worker isolate, for [PosixFs.debugKillSyncWorker].
+  Isolate? isolate;
+  var _exited = false;
+
+  /// `true` once the worker isolate has terminated.
+  bool get exited => _exited;
+
+  /// Fails every outstanding request so its caller re-runs the sync inline
+  /// instead of waiting forever for a reply that will never come.
+  void _markExited() {
+    _exited = true;
+    final pending = _pending.toList();
+    _pending.clear();
+    for (final request in pending) {
+      if (!request.isCompleted) {
+        request.completeError(StateError('Sync worker exited'));
+      }
     }
   }
 }

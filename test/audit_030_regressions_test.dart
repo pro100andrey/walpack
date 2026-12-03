@@ -1207,10 +1207,13 @@ void main() {
         final pack = await WalPack.openFile(path);
         await pack.putChunk('a', _utf8('v1'));
 
+        final old = DateTime.now().subtract(const Duration(hours: 1));
         final deadTmp = File('$path.compact.99999999.0.tmp')
-          ..writeAsStringSync('dead');
+          ..writeAsStringSync('dead')
+          ..setLastModifiedSync(old);
         final liveTmp = File('$path.compact.$pid.99.tmp')
-          ..writeAsStringSync('live');
+          ..writeAsStringSync('live')
+          ..setLastModifiedSync(old);
 
         await pack.compact();
         expect(deadTmp.existsSync(), isFalse);

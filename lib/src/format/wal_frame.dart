@@ -232,6 +232,7 @@ final class ParsedFrameHeader {
     required this.itemCount,
     required this.seq,
     required this.payloadLen,
+    this.seqExceedsPlatformRange = false,
   });
 
   /// Frame type byte (`1` = `txBatch`).
@@ -244,10 +245,18 @@ final class ParsedFrameHeader {
   final int itemCount;
 
   /// Transaction sequence number.
+  ///
+  /// Meaningless (`0`) when [seqExceedsPlatformRange] is `true`. On the VM a
+  /// stored value `>= 2^63` reads back negative and is rejected as corrupt by
+  /// [validateFrameHeader].
   final int seq;
 
   /// Byte length of the frame payload (between header and 8-byte trailer).
   final int payloadLen;
+
+  /// `true` if the stored `seq` is intact but cannot be represented on this
+  /// platform (beyond the JS 53-bit safe integer range).
+  final bool seqExceedsPlatformRange;
 }
 
 /// Decoded metadata section inside a WAL frame payload.
@@ -298,6 +307,102 @@ void checkFrameLimits({
     throw ArgumentError(
       'Commit payload ($payloadLen bytes) exceeds maxFramePayloadBytes '
       '(${limits.maxFramePayloadBytes}); split the transaction',
+    );
+  }
+}
+
+/// Encoded byte length of `writeVarUint(value)` for a non-negative [value].
+int varUintEncodedLength(int value) {
+  var length = 1;
+  var rest = value;
+  while (rest >= 0x80) {
+    rest = rest ~/ 0x80;
+    length++;
+  }
+  return length;
+}
+
+/// Encoded byte length of `writeVarString(value)` (VarUint UTF-8 byte count
+/// followed by the UTF-8 bytes) for well-formed UTF-16 [value].
+int varStringEncodedLength(String value) {
+  var bytes = 0;
+  var i = 0;
+  while (i < value.length) {
+    final unit = value.codeUnitAt(i);
+    if (unit < 0x80) {
+      bytes += 1;
+    } else if (unit < 0x800) {
+      bytes += 2;
+    } else if (unit >= 0xD800 && unit <= 0xDBFF && i + 1 < value.length) {
+      bytes += 4;
+      i++;
+    } else {
+      bytes += 3;
+    }
+    i++;
+  }
+  return varUintEncodedLength(bytes) + bytes;
+}
+
+/// Fixed bytes of one put record in frame metadata, excluding its key:
+/// kind (u8), codecId (u8), flags (u16), storedLength, rawLength,
+/// payloadCrc32, contentHash lo/hi, and dataRelOffset (u32 each).
+const int _putRecordFixedBytes = 1 + 1 + 2 + 6 * 4;
+
+/// Metadata (`indexLen`) bytes [buildCommitFrameSegments] emits for a frame
+/// containing only a put of [key] with [indexData] and nothing else.
+///
+/// This is the smallest frame such a put can ever travel in, so a put whose
+/// payload does not fit next to it can never be committed.
+int singlePutFrameIndexLen(String key, ChunkIndexData indexData) {
+  // opCount (0) + putCount (1) + put record + deleteCount (0).
+  var length = 1 + 1 + varStringEncodedLength(key) + _putRecordFixedBytes + 1;
+  if (!indexData.isEmpty) {
+    // indexedCount (1) + ordinal (0) + int and string index entries.
+    length += 1 + 1 + varUintEncodedLength(indexData.intIndexes.length);
+    for (final name in indexData.intIndexes.keys) {
+      length += varStringEncodedLength(name) + 8;
+    }
+    length += varUintEncodedLength(indexData.stringIndexes.length);
+    for (final entry in indexData.stringIndexes.entries) {
+      length +=
+          varStringEncodedLength(entry.key) +
+          varStringEncodedLength(entry.value);
+    }
+  }
+  return length;
+}
+
+/// Metadata (`indexLen`) bytes of a frame containing a single WAL operation
+/// and nothing else: opCount (1) + 20-byte op record + putCount (0) +
+/// deleteCount (0).
+const singleOpFrameIndexLen = 23;
+
+/// Throws [ArgumentError] if a single entry ([what]) with [storedLength]
+/// payload bytes cannot fit even alone in a frame with [indexLen] metadata.
+///
+/// Rejects at queue time an entry that [checkFrameLimits] would otherwise
+/// reject at frame build with a misleading "split the transaction" message.
+void checkEntryFitsInFrame({
+  required String what,
+  required int indexLen,
+  required int storedLength,
+  required WalPackLimits limits,
+}) {
+  if (indexLen > limits.maxIndexHeaderBytes) {
+    throw ArgumentError(
+      '$what needs $indexLen bytes of frame metadata, which exceeds '
+      'maxIndexHeaderBytes (${limits.maxIndexHeaderBytes})',
+    );
+  }
+  final payloadLen = frameMetaPrefixSize + indexLen + storedLength;
+  if (payloadLen > limits.maxFramePayloadBytes ||
+      payloadLen > maxEncodablePayloadLen) {
+    throw ArgumentError(
+      '$what needs a $payloadLen-byte WAL frame payload ($storedLength stored '
+      'bytes plus frame metadata), which exceeds maxFramePayloadBytes '
+      '(${limits.maxFramePayloadBytes}); store less data per entry or raise '
+      'maxFramePayloadBytes',
     );
   }
 }
@@ -615,7 +720,7 @@ EncodedCommitFrame buildSingleOpFrameBytes({
   int? payloadCrc32,
   WalPackLimits limits = const WalPackLimits.standard(),
 }) {
-  const indexLen = 23;
+  const indexLen = singleOpFrameIndexLen;
   const dataRelOffset = frameMetaPrefixSize + indexLen;
   final storedLen = storedBytes.length;
   final payloadLen = dataRelOffset + storedLen;
@@ -823,14 +928,16 @@ ParsedFrameHeader? tryParseFrameHeader(Uint8List bytes) {
   final frameType = r.readUint8();
   final flags = r.readUint8();
   final itemCount = r.readUint16(.little);
-  int seq;
+  var seq = 0;
+  var seqExceedsPlatformRange = false;
   try {
     seq = readSafeUint64(r);
   } on WalPackUnsupportedException {
     // CRC-valid but unrepresentable on this platform (JS 53-bit): report it
     // as an intact-but-unsupported header so it is never mistaken for a torn
-    // tail.
-    seq = -1;
+    // tail. A dedicated flag (not a sentinel seq) keeps VM values that read
+    // back negative (`>= 2^63`) classified as corrupt instead.
+    seqExceedsPlatformRange = true;
   }
   final payloadLen = r.readUint32(.little);
 
@@ -840,6 +947,7 @@ ParsedFrameHeader? tryParseFrameHeader(Uint8List bytes) {
     itemCount: itemCount,
     seq: seq,
     payloadLen: payloadLen,
+    seqExceedsPlatformRange: seqExceedsPlatformRange,
   );
 }
 
@@ -855,7 +963,7 @@ String? unsupportedFrameHeaderReason(ParsedFrameHeader header) {
     return 'unsupported incompatible frame flags '
         '0x${header.flags.toRadixString(16)}';
   }
-  if (header.seq == -1) {
+  if (header.seqExceedsPlatformRange) {
     return 'frame seq exceeds JavaScript 53-bit safe integer range';
   }
   return null;

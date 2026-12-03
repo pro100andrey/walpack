@@ -155,6 +155,7 @@ PendingChunkPut encodeChunkPut({
   Map<String, String>? stringIndexes,
   bool webSafeIntegers = false,
   bool computeContentHash = true,
+  bool walFrameEntry = true,
 }) {
   _validateKeyAndSize(
     key: key,
@@ -180,6 +181,15 @@ PendingChunkPut encodeChunkPut({
       actualCodec = requestedCodec;
       storedBytes = encoded;
     }
+  }
+
+  if (walFrameEntry) {
+    checkEntryFitsInFrame(
+      what: 'Chunk "$key"',
+      indexLen: singlePutFrameIndexLen(key, indexData),
+      storedLength: storedBytes.length,
+      limits: limits,
+    );
   }
 
   // Copy small uncompressed payloads so reusing a scratch buffer inside a
@@ -244,6 +254,13 @@ PendingOpWrite encodeOpWrite({
       storedBytes = encoded;
     }
   }
+
+  checkEntryFitsInFrame(
+    what: 'Op payload',
+    indexLen: singleOpFrameIndexLen,
+    storedLength: storedBytes.length,
+    limits: limits,
+  );
 
   if (actualCodec == codecIdNone &&
       storedBytes.isNotEmpty &&
@@ -447,6 +464,7 @@ final class CommitBuilder {
     Map<String, String>? stringIndexes,
     bool skipIfUnchanged = false,
   }) {
+    _ensureMutable();
     final writer = _writerPool.acquireInstance(initialBufferSize);
     try {
       encode(writer);
@@ -480,6 +498,7 @@ final class CommitBuilder {
     Map<String, int>? intIndexes,
     Map<String, String>? stringIndexes,
   }) {
+    _ensureMutable();
     if (containsKey(key)) {
       return false;
     }
@@ -635,6 +654,7 @@ final class CommitBuilder {
     int codecId = codecIdNone,
     int initialBufferSize = 256,
   }) {
+    _ensureMutable();
     final writer = _writerPool.acquireInstance(initialBufferSize);
     try {
       encode(writer);
@@ -730,6 +750,8 @@ final class CompactBuilder {
       stringIndexes: stringIndexes,
       webSafeIntegers: _webSafeIntegers,
       computeContentHash: _computeContentHash,
+      // Compaction writes into the Base Snapshot, never into a WAL frame.
+      walFrameEntry: false,
     );
     _deletes.remove(key);
     _overrides[key] = entry;
@@ -747,6 +769,7 @@ final class CompactBuilder {
     Map<String, int>? intIndexes,
     Map<String, String>? stringIndexes,
   }) {
+    _ensureMutable();
     final writer = _writerPool.acquireInstance(initialBufferSize);
     try {
       encode(writer);

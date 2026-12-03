@@ -132,7 +132,9 @@ Future<WalScanResult> scanWalTail({
           sealedTornSeq: sealed ? frameSeq : null,
         );
       }
-      final laterLabel = later.seq == -1 ? '>2^53' : '${later.seq}';
+      final laterLabel = later.seqExceedsPlatformRange
+          ? '>2^53'
+          : '${later.seq}';
       return corrupt(
         '$reason; intact frame seq $laterLabel follows at offset '
         '${later.offset}',
@@ -398,7 +400,7 @@ Future<WalScanResult> scanWalTail({
 /// Only runs on the failure path. Sequence numbers are bounded by how many
 /// minimal frames fit in the remaining bytes, which filters out frame-like
 /// byte patterns embedded in chunk payloads.
-Future<({int offset, int seq})?> _findLaterFrame({
+Future<({int offset, int seq, bool seqExceedsPlatformRange})?> _findLaterFrame({
   required StorageBackend backend,
   required int from,
   required int fileLength,
@@ -433,9 +435,14 @@ Future<({int offset, int seq})?> _findLaterFrame({
             header.frameType != frameTypeTxBatch ||
             header.payloadLen >= frameMetaPrefixSize;
         final plausibleSeq =
-            header.seq == -1 || (header.seq > afterSeq && header.seq <= maxSeq);
+            header.seqExceedsPlatformRange ||
+            (header.seq > afterSeq && header.seq <= maxSeq);
         if (validTxLen && plausibleSeq) {
-          return (offset: offset, seq: header.seq);
+          return (
+            offset: offset,
+            seq: header.seq,
+            seqExceedsPlatformRange: header.seqExceedsPlatformRange,
+          );
         }
       }
     }

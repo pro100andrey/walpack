@@ -157,8 +157,13 @@ List<ChunkMeta> decodeToc(
           throw WalPackCorruptException('Duplicate key "$key" in Base TOC');
         }
         if (cmp > 0) {
-          // Out-of-order TOC fallback: switch to Set verification once.
-          seenKeys = <String>{for (final e in entries) e.key, key};
+          // Out-of-order TOC fallback: switch to Set verification once. The
+          // keys read so far are strictly ascending (hence unique), but
+          // [key] itself may repeat any of them, not just [prevKey].
+          seenKeys = <String>{for (final e in entries) e.key};
+          if (!seenKeys.add(key)) {
+            throw WalPackCorruptException('Duplicate key "$key" in Base TOC');
+          }
         }
       }
       prevKey = key;

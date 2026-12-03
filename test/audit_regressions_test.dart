@@ -379,7 +379,11 @@ void main() {
         await pack0.close();
         Link(link).createSync(real);
         PosixFs.chmod(real, 384); // 0600
-        final stale = File('$real.compact.99999.0.tmp')..writeAsStringSync('x');
+        final stale = File('$real.compact.99999.0.tmp')
+          ..writeAsStringSync('x')
+          ..setLastModifiedSync(
+            DateTime.now().subtract(const Duration(hours: 1)),
+          );
 
         final pack = await WalPack.openFile(link);
         await pack.putChunk('b', _utf8('b'));

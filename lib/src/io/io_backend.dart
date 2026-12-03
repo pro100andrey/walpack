@@ -757,9 +757,20 @@ int? readPermissionBits(String path) {
   }
 }
 
+/// Minimum age (time since last write) before a POSIX compaction temp file
+/// whose owner PID looks dead may be swept.
+///
+/// `kill(pid, 0)` only sees this PID namespace and host: a peer compacting
+/// from another container or NFS client can look dead while it is still
+/// writing. A live compaction rewrites its temp continuously, so a temp left
+/// untouched this long is safe to treat as orphaned.
+const _compactionTempGracePeriod = Duration(minutes: 10);
+
 /// Deletes `<target>.compact.<pid>.<n>.tmp` files orphaned by a crashed
-/// process whose PID is confirmed dead (`ESRCH` on POSIX, or older than 24h
-/// on Windows). Never touches temp files owned by live processes.
+/// process: on POSIX the owner PID must be confirmed dead (`ESRCH`) AND the
+/// file must be untouched for [_compactionTempGracePeriod]; on Windows the
+/// file must be older than 24h. Never touches temp files that are still being
+/// written.
 void _sweepStaleCompactionTemps(String targetPath) {
   try {
     final target = File(targetPath).absolute;
@@ -769,7 +780,12 @@ void _sweepStaleCompactionTemps(String targetPath) {
     final pattern = RegExp(
       '^${RegExp.escape(base)}\\.compact\\.(\\d+)\\.\\d+\\.tmp\$',
     );
-    final staleCutoff = DateTime.now().subtract(const Duration(hours: 24));
+    final now = DateTime.now();
+    final staleCutoff = now.subtract(
+      Platform.isWindows
+          ? const Duration(hours: 24)
+          : _compactionTempGracePeriod,
+    );
     for (final entity in dir.listSync(followLinks: false)) {
       if (entity is! File) {
         continue;
@@ -783,9 +799,10 @@ void _sweepStaleCompactionTemps(String targetPath) {
       if (ownerPid == null) {
         continue;
       }
-      final canDelete = Platform.isWindows
-          ? entity.statSync().modified.isBefore(staleCutoff)
-          : PosixFs.isProcessDefinitelyDead(ownerPid);
+      final idleLongEnough = entity.statSync().modified.isBefore(staleCutoff);
+      final canDelete =
+          idleLongEnough &&
+          (Platform.isWindows || PosixFs.isProcessDefinitelyDead(ownerPid));
       if (!canDelete) {
         continue;
       }
