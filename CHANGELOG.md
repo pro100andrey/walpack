@@ -1,150 +1,105 @@
 ## 0.3.0
 
-Pre-1.0 binary format upgrade (`WLPK` v2) and comprehensive audit fixes across
-data safety, multi-process coordination, cross-platform portability, and
-concurrency.
+New binary format (`WLPK` v2) and a second audit pass. Containers written by
+0.2.x cannot be opened; see **Breaking**.
 
-### Breaking
+- **Breaking:** Binary format `WLPK` v2 (`walPackFormatVersion = 2`). 0.2.x
+  (`WLPK` v1) containers are rejected with
+  `WalPackUnsupportedVersionException`.
+  - 128-byte superblock with `compatFlags` / `incompatFlags` and reserved
+    zero bytes for forward-compatible evolution.
+  - Frame metadata and every op payload carry their own CRC32-C, so metadata
+    of large frames and op payloads are verified on read.
+  - Skippable frame types (`frameType & 0x80`) and frame metadata extensions.
+  - Lock files hold a `[committedGen, pendingGen]` pair (two-phase
+    compaction swap).
+- **Breaking:** `ChunkMeta.flags` bits `0xF000` are reserved; application
+  flags are limited to `0..maxChunkFlags` (`0x0FFF`).
+- **Breaking:** New `WalPackUnsupportedException` (superclass of
+  `WalPackUnsupportedVersionException`) replaces `WalPackCorruptException` for
+  unknown `incompatFlags`, reserved chunk flags, unknown non-skippable frame
+  types, and 64-bit integers beyond JS 53-bit precision on Web.
+- **Breaking:** Keys, index names, and string index values with unpaired
+  UTF-16 surrogates throw `ArgumentError` (they were stored as `U+FFFD`,
+  which could make a compacted container unopenable).
+- **Breaking:** `putChunk`, `putChunkWith`, `appendOp`, and `appendOpWith`
+  report validation errors as failed `Future`s instead of throwing
+  synchronously.
 
-- **Binary format `WLPK` v2 (`walPackFormatVersion = 2`):**
-  - Superblock expanded from 64 to **128 bytes** with split `compatFlags` /
-    `incompatFlags`, explicit `indexLength`, and 56 reserved zero bytes for
-    forward-compatible v2.x evolution.
-  - WAL `txBatch` frames now begin with `[indexLen: u32, metaCrc32: u32]` so
-    metadata is always CRC-verified even for `> 64 KiB` frames, and every WAL
-    op carries its own `payloadCrc32`.
-  - Added skippable WAL frames (`frameType & 0x80 != 0`) and compatible frame
-    metadata extensions (`frameFlagHasExtension`).
-  - Upper 4 bits of `ChunkMeta.flags` (`0xF000`) are now reserved for system
-    use; application chunk flags are restricted to 12 bits (`0..maxChunkFlags`,
-    `0x0FFF`).
-  - Containers written by `0.2.x` (`WLPK` v1) are rejected with
-    `WalPackUnsupportedVersionException` (a subclass of the new
-    `WalPackUnsupportedException`).
-- **Exception hierarchy:** Added `WalPackUnsupportedException` (superclass of
-  `WalPackUnsupportedVersionException`). Reading 64-bit integers beyond JS
-  53-bit precision on Web, unknown `incompatFlags`, reserved chunk flag bits,
-  or unknown non-skippable frame types now throw `WalPackUnsupportedException`
-  instead of `WalPackCorruptException`.
-- **Unpaired UTF-16 surrogates rejected:** Chunk keys, deletes, index names,
-  and string index values containing unpaired surrogates (`0xD800..0xDFFF`) now
-  throw `ArgumentError` instead of silently collapsing to `U+FFFD`.
-- **Note on `pro_binary` re-exports:** `package:walpack/walpack.dart` continues
-  to re-export `pro_binary` readers/writers for convenience; future major
-  versions of `pro_binary` will therefore be coordinated with `walpack` major
-  releases.
+Data safety:
 
-### Data Safety & Correctness Fixes
+- A crash or error around the compaction `rename()` no longer leaves peers
+  writing to the replaced file or the handle using stale offsets; a handle
+  that cannot reconcile with the disk is poisoned.
+- `compact()` checks `maxEntryCount`, `maxTocBytes`, and `maxBaseIndexBytes`
+  before replacing the file, and `commit()` checks `maxEntryCount`, so neither
+  can produce a container that fails to open.
+- Reusing a buffer within one transaction can no longer silently lose the
+  commit: payloads up to 4 KiB are copied, and larger borrowed ones are
+  re-checked and throw `StateError` before anything is written.
+- A final frame that was completely written but fails its CRC (power loss can
+  produce this as well as bit rot) is copied to `<path>.torn.<seq>` before the
+  tail is truncated (`WalPackStats.quarantinedTailPath` /
+  `quarantinedTornBytes`).
+- A put or op too large to fit in a WAL frame even alone is rejected with
+  `ArgumentError` when queued (it used to fail at frame build with a
+  misleading "split the transaction" message).
+- `readOps()` verifies op CRCs when `verifyChecksumOnRead` is on,
+  `compact(retainOpsAfterSeq:)` verifies retained ops, and
+  `verifyIntegrity()` rebuilds the live chunk map from disk.
+- Decoding is stricter: `decodeToc` rejects every duplicate key (a repeat
+  that was also the first out-of-order key slipped through),
+  `decodeSuperblock` requires a printable ASCII `appId`, and a frame
+  `seq >= 2^63` on the VM is reported as corrupt.
+- `Lz4BlockCodec.decode` rejects claimed sizes above the LZ4 expansion bound
+  before allocating.
+- Every builder method throws `StateError` once the callback has returned,
+  including `putBlobIfAbsent` and the `*With` variants (before `encode` runs).
 
-- **Buffer reuse / mutation protection:** Uncompressed chunk and op payloads
-  `<= 4 KiB` are copied automatically on `putChunk` / `appendOp`; borrowed
-  uncompressed payloads `> 4 KiB` have their CRC32-C re-verified at frame
-  assembly and throw `StateError` before any bytes touch storage if mutated.
-- **Pre-write & pre-swap limits:** `commit()` now enforces
-  `limits.maxEntryCount` before writing, and `compact()` validates
-  `maxEntryCount`, `maxTocBytes`, and `maxBaseIndexBytes` before
-  `atomicReplace` so an unopenable file can never replace the active container.
-- **Post-swap compaction safety & two-phase `.lock` protocol:** Lock files now
-  persist a 16-byte `[committedGen, pendingGen]` pair written before and after
-  `rename()` via `AtomicSwapLifecycleBackend` /
-  `TwoPhaseGenerationLockStrategy`. Peers never fall into stale-inode or ABA
-  generation bugs if a crash happens around `rename()`, and a failure after
-  `rename()` reconciles local state from disk (or poisons the handle cleanly).
-- **Power-loss recovery & `<path>.torn.<seq>` quarantine:** A trailing WAL
-  frame with intact header CRC and `COMT` trailer whose payload/metadata CRC
-  fails (indistinguishable on disk between out-of-order power-loss page
-  writeback and bit-rot) is preserved to `<path>.torn.<seq>` (reported in
-  `WalPackStats.quarantinedTailPath` / `quarantinedTornBytes`) before
-  truncating so writable opens still recover after power loss without silently
-  discarding data; intact later frames (including future unsupported frame
-  types) still prevent truncation as mid-WAL corruption.
-- **Short legacy file detection:** Opening or syncing a `< 128`-byte `0.2.x`
-  (`WLPK` v1) container checks magic and version before length so migration
-  code receives `WalPackUnsupportedVersionException` rather than
-  `WalPackCorruptException`.
-- **Superblock strictness & retained-op compaction safety:** `decodeSuperblock`
-  enforces zeroed `reserved0` and `68..123` reserved bytes (when no unknown
-  `compatFlags` are set) plus printable ASCII `appId`, and
-  `compact(retainOpsAfterSeq:)` verifies each retained op's CRC32-C before
-  `atomicReplace`.
-- **Torn tail tracking & truncation:** Repeated `sync()` / `watch()` ticks on
-  an untruncated torn tail no longer accumulate `stats.recoveredTornBytes` or
-  rescan unchanged bytes; committing a shorter frame over a previously synced
-  torn tail truncates the leftover bytes.
-- **`readOps()` & `verifyIntegrity()`:** `readOps()` verifies per-op CRC32-C
-  when `verifyChecksumOnRead` is enabled; `verifyIntegrity()` reconstructs the
-  live chunk map directly from disk (`Base TOC + WAL`) and verifies all op
-  payloads and codecs.
-- **POSIX security & durability:** Temp files created during `compact()`,
-  quarantine, and `backupToFile()` are born with `0600` (`O_CREAT | O_EXCL |
-  O_CLOEXEC`, never following dangling symlinks) and `0o777`-masked `chmod`
-  before data is written; stale `*.compact.<pid>.<n>.tmp` files are swept only
-  after confirming `<pid>` is dead (`ESRCH`) AND the file has not been written
-  for 10 minutes (a peer in another PID namespace or on another NFS host can
-  look dead while still compacting); macOS/iOS flushes reuse a companion
-  descriptor and a lazy persistent sync isolate for `fcntl(F_FULLFSYNC)` with
-  zero isolate spawns per commit. A failed spawn is retried and a sync isolate
-  that dies is replaced, with any request in flight re-run on the calling
-  isolate instead of hanging `flush()` / `compact()`.
-- **OS lock error classification:** Non-contention `FileSystemException`s
-  (`ENOLCK`, `EBADF`, `EOPNOTSUPP`, etc.) fail immediately with
-  `WalPackLockException` instead of spinning until `lockTimeout`.
-- **LZ4 pre-allocation guard:** `Lz4BlockCodec.decode` rejects inputs whose
-  claimed `expectedRawLength` exceeds the theoretical LZ4 expansion bound
-  (`src.length * 255`) before allocating.
-- **Entries that can never fit a WAL frame:** A put or op whose stored payload
-  plus its own frame metadata exceeds `maxFramePayloadBytes` (or whose
-  metadata exceeds `maxIndexHeaderBytes`) is rejected with `ArgumentError`
-  naming the entry when it is queued, instead of failing at frame build with
-  "split the transaction". The default `maxFramePayloadBytes` is now 257 MiB
-  so a chunk or op of exactly `maxChunkRawBytes` (256 MiB) stored uncompressed
-  still fits. `compact(rewrite:)` overrides are not bound by the frame limit.
-- **Duplicate TOC keys:** `decodeToc` now rejects a repeated key that is also
-  the first out-of-order key (e.g. `a, b, a`), which previously slipped
-  through the unsorted-TOC fallback.
-- **Transient-handle cache hits:** `readChunk()` / `readChunkWith()` on
-  transient-handle backends (Windows default `keepHandleOpen: false`) no
-  longer serve a cached value before revalidating against a peer compaction.
-- **Sealed builders:** `putBlobIfAbsent`, `putChunkWith`, `appendOpWith`, and
-  `CompactBuilder.putChunkWith` throw `StateError` after the callback returned
-  before checking keys or running `encode` (previously `putBlobIfAbsent`
-  returned `false` for an existing key and the `*With` variants ran `encode`
-  first).
-- **Frame `seq >= 2^63` on the VM:** A CRC-valid header whose `seq` reads
-  back negative is reported as corrupt instead of as "exceeds JavaScript
-  53-bit range" (`WalPackUnsupportedException`).
-- **Corrupt read-only tails:** A read-only handle stopped at mid-WAL
-  corruption no longer rescans the rest of the file on every `watch()` tick.
+Multi-process and I/O:
 
-### API, Concurrency & Performance
+- `watch()` reports external changes even when a `commit()`, `compact()`,
+  `sync()`, or read picked them up first.
+- `readChunk()` / `readChunkWith()` on transient-handle backends (Windows
+  default `keepHandleOpen: false`) revalidate before serving cached values.
+- Torn or corrupt tails left on disk are not rescanned on every `sync()` /
+  `watch()` tick and no longer inflate `stats.recoveredTornBytes`; a commit
+  over a synced torn tail truncates the leftover bytes.
+- Lock errors other than contention (`ENOLCK`, `EBADF`, `EOPNOTSUPP`, ...)
+  fail immediately with `WalPackLockException` instead of waiting for
+  `lockTimeout`.
+- `IoStorageBackend` is safe for concurrent calls.
+- POSIX: compaction, quarantine, and backup temp files are created `0600`
+  (`O_CREAT | O_EXCL`, never following symlinks) before data is written;
+  orphaned `*.compact.<pid>.<n>.tmp` files are swept only when `<pid>` is dead
+  and the file has been idle for 10 minutes. macOS/iOS flush with
+  `F_FULLFSYNC`.
 
-- **New APIs:**
-  - `WalPack.flush()` explicit durability barrier (and `CommitNoOp` with
-    `flush: true` now flushes prior buffered writes).
-  - `WalPackOptions.webSafeIntegers` (enforce JS 53-bit integer bounds on all
-    platforms), `WalPackOptions.computeContentHash` (opt out of XXH32 content
-    hashing when `skipIfUnchanged` is unused), and `WalPackOptions.copyWith()`.
-  - `CommitResult.seq`, `CommitResult.requireCommitted()`, and
-    `CommitResult.throwIfConflict()`.
-  - `MemoryStorageBackend.simulateCrash({int? keepUnflushedBytes, Random? random})`
-    for partial-tail crash simulation.
-- **`watch()` reliability:** `watch()` now forwards external `SyncAppended` /
-  `SyncCompacted` events discovered during `commit()`, `compact()`, `sync()`,
-  and read revalidation instead of missing them.
-- **Reader-writer concurrency & `IoStorageBackend` safety:** Replaced the
-  single engine mutex with `AsyncRwLock` (allowing concurrent reads and
-  lock-free LRU cache hits during `verifyIntegrity()`), serialized
-  `RandomAccessFile` access inside `IoStorageBackend` (fixing concurrent async
-  reads in `IoMode.async` and large `IoMode.hybrid` reads), and moved
-  compression/hashing out of exclusive locks in `putChunk` / `appendOp`.
-- **Two-tier LSM index store:** `SortedKeyIndex` and `SecondaryIndexStore` now
-  maintain `_base` + `_delta` + `_pending` with cached 3-way range merges so
-  interleaved write+query workloads never trigger $O(N)$ base rebuilds.
-- **Async error consistency:** `putChunk`, `putChunkWith`, `appendOp`, and
-  `appendOpWith` consistently return rejected `Future`s on validation errors.
-- **CI & Testing:** Added `dart test -p node` on all pure-Dart suites, a
-  `dart2wasm` + Node.js runtime job, a `dart pub downgrade` job, a seeded
-  decoder mutation fuzzer, and comprehensive regression tests.
+Performance:
+
+- Reads run concurrently (a reader-writer lock replaces the engine mutex),
+  and compression and hashing run outside the exclusive lock.
+- Key and secondary indexes no longer rebuild their base on queries
+  interleaved with writes.
+
+New APIs:
+
+- `WalPack.flush()`; `commit(flush: true)` with nothing to write now flushes
+  earlier buffered writes.
+- `WalPackOptions.webSafeIntegers` (enforce JS 53-bit integer bounds on all
+  platforms), `WalPackOptions.computeContentHash` (skip XXH32 hashing when
+  `skipIfUnchanged` is not used), and `WalPackOptions.copyWith()`.
+- `CommitResult.seq`, `CommitResult.requireCommitted()`, and
+  `CommitResult.throwIfConflict()`.
+- `MemoryStorageBackend.simulateCrash(keepUnflushedBytes:, random:)` for
+  partial-tail crash simulation.
+- `AtomicSwapLifecycleBackend`, `QuarantineStorageBackend`, and
+  `TwoPhaseGenerationLockStrategy` interfaces for custom backends and locks.
+
+Behavior changes:
+
+- The default `maxFramePayloadBytes` is 257 MiB (was 256 MiB), so a chunk or
+  op of exactly `maxChunkRawBytes` fits in a frame.
 
 ## 0.2.0
 

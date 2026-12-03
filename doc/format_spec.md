@@ -71,7 +71,7 @@ Structural invariants validated on open and `verifyIntegrity()`:
 
 ## 4. Base TOC (`tocOffset .. tocOffset + tocLength`)
 
-Encodes `entryCount` sequential `ChunkMeta` records sorted in ascending **UTF-16 code-unit** `key` order (matching Dart's `String.compareTo`, i.e., lexicographic comparison of 16-bit UTF-16 code units — note that for supplementary characters `U+10000..U+10FFFF` vs BMP characters `U+E000..U+FFFF`, UTF-16 code-unit order differs from UTF-8 byte / Unicode scalar-value order):
+Encodes `entryCount` sequential `ChunkMeta` records sorted in ascending **UTF-16 code-unit** `key` order (Dart `String.compareTo`; this differs from UTF-8 byte order when comparing `U+E000..U+FFFF` with characters above `U+FFFF`):
 
 | Type | Field | Description |
 | --- | --- | --- |
@@ -94,7 +94,7 @@ Present when `Superblock.compatFlags & 0x0001 != 0` and protected end-to-end by 
 - `stringIndexCount (VarUint)` + string indexes:
   `name (VarString)`, `count (VarUint)`, followed by `count` pairs strictly sorted by `(value, tocEntries[chunkOrdinal].key)`: `(value: VarString, chunkOrdinal: u32 LE)`.
 
-**Sort order note:** Both `value` (for string indexes) and the tie-breaking `tocEntries[chunkOrdinal].key` are ordered by **UTF-16 code-unit comparison** (Dart `String.compareTo`), matching Base TOC order. Non-Dart implementations reading or writing `WLPK` v2 MUST sort and compare strings by UTF-16 code units rather than raw UTF-8 bytes.
+String `value`s and the tie-breaking keys use the same UTF-16 code-unit order as the Base TOC; non-Dart implementations MUST NOT compare raw UTF-8 bytes.
 
 `chunkOrdinal` references the 0-based index inside the Base TOC, avoiding duplicated key strings on disk and enabling zero-sort binary search on cold open. Duplicate index names, out-of-range ordinals, unsorted pairs, and duplicate `chunkOrdinal` entries within a single index are rejected with `WalPackCorruptException`.
 
@@ -170,7 +170,7 @@ If a writer crashes between writing `[G, G+1]` and completing `rename()` / updat
 ## 7. Integrity & Defensive Limits (`WalPackLimits`)
 
 - **CRC32-C:** Castagnoli polynomial (`0x82F63B78`, initial `0xFFFFFFFF`, final XOR `0xFFFFFFFF`).
-- **Torn Tail Healing & Sealed Tail Quarantine:** If EOF occurs mid-frame, or `headerCrc32` or `commitMagic` is missing/invalid on the trailing frame and **no intact frame follows it**, scanning stops at `validEndOffset` and writable opens truncate cleanly back to `validEndOffset`. If the trailing frame has both an intact `FrameHeader` and an intact `COMT` trailer yet fails `payloadCrc32` or `metaCrc32` (indistinguishable on disk between out-of-order power-loss page writeback and bit-rot), writable opens with `autoRecoverTornTail: true` copy the cut bytes into a sidecar `<path>.torn.<seq>` file (reported via `WalPackStats.quarantinedTailPath` and `WalPackStats.quarantinedTornBytes`) before truncating so the container remains openable without silently losing data.
+- **Torn Tail Healing & Sealed Tail Quarantine:** If EOF occurs mid-frame, or `headerCrc32` or `commitMagic` is missing/invalid on the trailing frame and **no intact frame follows it**, scanning stops at `validEndOffset` and writable opens truncate cleanly back to `validEndOffset`. If the trailing frame has an intact `FrameHeader` and `COMT` trailer yet fails `payloadCrc32` or `metaCrc32` (power loss or bit rot), writable opens with `autoRecoverTornTail: true` copy the cut bytes to `<path>.torn.<seq>` before truncating.
 - **Mid-WAL Corruption & Future-Version Protection:** A failing frame followed by **any** intact later frame (including frames of future/unsupported `frameType` or incompatible flags), an intact header with an unexpected `seq`, a CRC-valid frame whose metadata cannot be decoded, or a frame above the reader's limits is classified as **corruption** and is never truncated. Unknown incompatible flags/frame types or JS 53-bit overflows throw `WalPackUnsupportedException` without truncating.
 - **Header validation order:** Readers verify `headerCrc32` before interpreting any header field, so garbage bytes are always classified as a damaged header.
 - **Writer limits:** Writers enforce `maxEntryCount`, `maxFramePayloadBytes` (and `0xFFFFFFFF`), `maxIndexHeaderBytes`, `maxChunkRawBytes`, and `maxKeyLength` before writing, and `compact()` enforces `maxEntryCount`, `maxTocBytes`, and `maxBaseIndexBytes` before `atomicReplace`.
@@ -180,7 +180,7 @@ If a writer crashes between writing `[G, G+1]` and completing `rename()` / updat
 | --- | --- | --- |
 | `maxTocBytes` | `64 MiB` (`67,108,864`) | Superblock open, `compact()`, `sync()`, `verifyIntegrity()` |
 | `maxEntryCount` | `1,000,000` | `commit()`, `compact()`, Superblock open, `decodeToc`, `decodeBaseIndex`, `verifyIntegrity()` |
-| `maxFramePayloadBytes` | `257 MiB` (`269,484,032`; 1 MiB of metadata headroom above `maxChunkRawBytes`) | `CommitBuilder` / `putChunk` / `appendOp` (an entry that cannot fit alone in a frame is rejected when queued), `commit()`, WAL frame scanning (`scanWalTail`) |
+| `maxFramePayloadBytes` | `257 MiB` (`269,484,032`) | `CommitBuilder`, `putChunk`, `appendOp`, `commit()`, WAL frame scanning (`scanWalTail`) |
 | `maxChunkRawBytes` | `256 MiB` (`268,435,456`) | `CommitBuilder`, `CompactBuilder`, `appendOp`, TOC/WAL decode, reads |
 | `maxKeyLength` | `4,096` UTF-16 units | `readBoundedVarString`, `CommitBuilder`, `CompactBuilder`, `decodeBaseIndex` |
 | `maxIndexHeaderBytes` | `16 MiB` (`16,777,216`) | `commit()`, `appendOp()`, WAL frame metadata `indexLen` bounds check |

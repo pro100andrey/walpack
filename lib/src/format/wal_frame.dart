@@ -381,8 +381,8 @@ const singleOpFrameIndexLen = 23;
 /// Throws [ArgumentError] if a single entry ([what]) with [storedLength]
 /// payload bytes cannot fit even alone in a frame with [indexLen] metadata.
 ///
-/// Rejects at queue time an entry that [checkFrameLimits] would otherwise
-/// reject at frame build with a misleading "split the transaction" message.
+/// Called when an entry is queued, so the error names the entry rather than
+/// the whole transaction.
 void checkEntryFitsInFrame({
   required String what,
   required int indexLen,
