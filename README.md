@@ -3,7 +3,7 @@
 **Crash-safe, single-file binary container library for Dart.**
 Pure Dart · No bundled native libraries · VM, AOT, Flutter, Web & WASM
 
-Built on [`pro_binary`](https://pub.dev/packages/pro_binary), `walpack` pairs an immutable chunked Base Snapshot (`WLPK` v1) with an append-only CRC32-C Write-Ahead Log (WAL) for sub-millisecond cold opens, lazy chunk reads, $O(1)$ saves, binary-search indexes, and multi-process live synchronization.
+Built on [`pro_binary`](https://pub.dev/packages/pro_binary), `walpack` pairs an immutable chunked Base Snapshot (`WLPK` v2) with an append-only CRC32-C Write-Ahead Log (WAL) for sub-millisecond cold opens, lazy chunk reads, $O(1)$ saves, binary-search indexes, and multi-process live synchronization.
 
 ---
 
@@ -16,7 +16,7 @@ Built on [`pro_binary`](https://pub.dev/packages/pro_binary), `walpack` pairs an
 - **Fast Pure-Dart Codecs & Checksums:** Slicing-by-8 CRC32-C (`~1.12 GiB/s`), 32-bit stripe XXH32 (`~3.1 GiB/s`), pure-Dart LZ4 block compression (`~1.3 GiB/s` decode), plus native ZLib on `dart:io`.
 - **Multi-Process Ready:** Live change streams (`watch()`), lock-generation tracking (`sync()`), Optimistic Concurrency Control with automatic retry (`commitWithRetry`), consistent backups (`backupToFile`, `exportBytes`), and pluggable backends (`IoStorageBackend`, `MemoryStorageBackend`, `package:walpack/testing.dart`).
 
-> **Rules of thumb:** keep all handles to a file in one isolate per process; don't mutate buffers passed to `putChunk` until the future completes (read results are read-only views); enable `CompactionPolicy.auto()` in apps (compaction is manual by default).
+> **Rules of thumb:** keep all handles to a file in one isolate per process; don't mutate uncompressed buffers larger than 4 KiB passed to `putChunk` / `appendOp` until the future completes (smaller buffers are copied automatically, and read results are read-only views); enable `CompactionPolicy.auto()` in apps (compaction is manual by default).
 
 ---
 
@@ -24,7 +24,7 @@ Built on [`pro_binary`](https://pub.dev/packages/pro_binary), `walpack` pairs an
 
 ```yaml
 dependencies:
-  walpack: ^0.2.0
+  walpack: ^0.3.0
 ```
 
 ---
@@ -89,7 +89,7 @@ Measured on Linux x86_64 with `dart compile exe` — full results and tuning gui
 | --- | --- |
 | [**Getting Started & Recipes**](doc/getting_started.md) | Installation, `pro_binary` chunks, secondary indexes, `watch()` / `sync()`, OCC retry, compaction, autosave, backups, Web |
 | [**Architecture & Concurrency**](doc/architecture.md) | Snapshots + WAL, read-coalescing, `IoMode`, POSIX `fcntl` & Windows locks |
-| [**Binary Format (`WLPK` v1)**](doc/format_spec.md) | Superblock, sorted TOC & Base Index, WAL `CommitFrame`, `WalPackLimits` |
+| [**Binary Format (`WLPK` v2)**](doc/format_spec.md) | 128B Superblock, sorted TOC & Base Index, WAL `CommitFrame`, skippable frames, `WalPackLimits` |
 | [**Performance & Tuning**](doc/performance.md) | Full AOT benchmarks, caching, codecs, locking & memory characteristics |
 | [**Runnable Examples**](example/) | [`main.dart`](example/main.dart) · [`multiprocess_example.dart`](example/multiprocess_example.dart) · [`custom_backend_example.dart`](example/custom_backend_example.dart) |
 

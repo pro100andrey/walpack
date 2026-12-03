@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:meta/meta.dart';
 import 'package:pro_binary/pro_binary.dart';
 
+import '../codec/chunk_codec.dart';
 import '../errors.dart';
 import '../integrity/content_hash.dart';
 import '../integrity/crc32c.dart';
@@ -52,6 +53,7 @@ final class WalOpMeta {
     required this.flags,
     required this.storedLength,
     required this.rawLength,
+    required this.payloadCrc32,
     required this.fileOffset,
   });
 
@@ -69,6 +71,9 @@ final class WalOpMeta {
 
   /// Original uncompressed byte length.
   final int rawLength;
+
+  /// CRC32-C checksum of the stored (on-disk) operation bytes.
+  final int payloadCrc32;
 
   /// Absolute file offset where this operation's stored bytes begin.
   final int fileOffset;
@@ -124,6 +129,7 @@ final class PendingOpWrite {
     required this.flags,
     required this.codecId,
     required this.rawLength,
+    required this.payloadCrc32,
     required this.storedBytes,
   });
 
@@ -138,6 +144,9 @@ final class PendingOpWrite {
 
   /// Uncompressed length of the operation payload.
   final int rawLength;
+
+  /// CRC32-C checksum of [storedBytes].
+  final int payloadCrc32;
 
   /// Encoded bytes ready for scatter-gather writing.
   final Uint8List storedBytes;
@@ -315,7 +324,8 @@ EncodedCommitFrame buildCommitFrameSegments({
         ..writeUint8(op.codecId)
         ..writeUint8(op.flags)
         ..writeUint32(op.storedBytes.length, .little)
-        ..writeUint32(op.rawLength, .little);
+        ..writeUint32(op.rawLength, .little)
+        ..writeUint32(op.payloadCrc32, .little);
       opOffsetPositions[i] = metaWriter.bytesWritten;
       metaWriter.writeUint32(0, .little);
     }
@@ -381,10 +391,10 @@ EncodedCommitFrame buildCommitFrameSegments({
     }
     checkFrameLimits(
       indexLen: indexLen,
-      payloadLen: 4 + indexLen + dataBytes,
+      payloadLen: frameMetaPrefixSize + indexLen + dataBytes,
       limits: limits,
     );
-    final dataStartRel = 4 + indexLen;
+    final dataStartRel = frameMetaPrefixSize + indexLen;
     var runningDataRel = dataStartRel;
 
     final payloadStartInFile = fileOffset + frameHeaderSize;
@@ -399,6 +409,7 @@ EncodedCommitFrame buildCommitFrameSegments({
           flags: op.flags,
           storedLength: op.storedBytes.length,
           rawLength: op.rawLength,
+          payloadCrc32: op.payloadCrc32,
           fileOffset: payloadStartInFile + runningDataRel,
         ),
       );
@@ -445,7 +456,8 @@ EncodedCommitFrame buildCommitFrameSegments({
     final totalItems = ops.length + puts.length + deletes.length;
     final clampedItems = totalItems > 65535 ? 65535 : totalItems;
 
-    // Assemble FrameHeader (bytes 0..20) + headerCrc32 + indexLen prefix.
+    // Assemble FrameHeader (bytes 0..20) + headerCrc32 + [indexLen, metaCrc32].
+    final metaCrc32 = crc32c(metaBytes);
     frameWriter
       ..writeUint8(walHeaderMagic0)
       ..writeUint8(walHeaderMagic1)
@@ -460,26 +472,55 @@ EncodedCommitFrame buildCommitFrameSegments({
     final headerCrc = crc32c(frameWriter.toBytes(), 0, 20);
     frameWriter
       ..writeUint32(headerCrc, .little)
-      ..writeUint32(indexLen, .little);
+      ..writeUint32(indexLen, .little)
+      ..writeUint32(metaCrc32, .little);
 
     // Compute incremental CRC32-C over the payload without copying blobs.
-    final indexLenBytes = Uint8List.sublistView(
+    final prefixBytes = Uint8List.sublistView(
       frameWriter.toBytes(),
       frameHeaderSize,
-      frameHeaderSize + 4,
+      frameHeaderSize + frameMetaPrefixSize,
     );
-    var crcAcc = crc32cUpdate(crc32cInitial, indexLenBytes);
-    crcAcc = crc32cUpdate(crcAcc, metaBytes);
+    var crcAcc = crc32cUpdate(crc32cInitial, prefixBytes);
+    crcAcc =
+        crc32cCombine(crc32cFinalize(crcAcc), metaCrc32, metaBytes.length) ^
+        0xFFFFFFFF;
 
     frameWriter.writeView(metaBytes);
     for (final op in ops) {
       if (op.storedBytes.isNotEmpty) {
-        crcAcc = crc32cUpdate(crcAcc, op.storedBytes);
+        if (op.codecId == codecIdNone &&
+            op.storedBytes.length > copyPayloadThreshold) {
+          final currentCrc = crc32c(op.storedBytes);
+          if (currentCrc != op.payloadCrc32) {
+            throw StateError(
+              'Operation payload buffer was mutated after appendOp() before '
+              'commit completed',
+            );
+          }
+        }
+        crcAcc =
+            crc32cCombine(
+              crc32cFinalize(crcAcc),
+              op.payloadCrc32,
+              op.storedBytes.length,
+            ) ^
+            0xFFFFFFFF;
         frameWriter.writeView(op.storedBytes);
       }
     }
     for (final put in puts) {
       if (put.storedBytes.isNotEmpty) {
+        if (put.codecId == codecIdNone &&
+            put.storedBytes.length > copyPayloadThreshold) {
+          final currentCrc = crc32c(put.storedBytes);
+          if (currentCrc != put.payloadCrc32) {
+            throw StateError(
+              'Payload buffer for chunk "${put.key}" was mutated after '
+              'putChunk() before commit completed',
+            );
+          }
+        }
         crcAcc =
             crc32cCombine(
               crc32cFinalize(crcAcc),
@@ -527,7 +568,7 @@ EncodedCommitFrame buildCommitFrameSegments({
 /// Fast-path encoder for a transaction containing a single WAL operation and no
 /// chunk puts or deletes.
 ///
-/// Emits the exact same `WLPK` v1 wire bytes as [buildCommitFrameSegments], but
+/// Emits the exact same `WLPK` v2 wire bytes as [buildCommitFrameSegments], but
 /// uses a single pooled `BinaryWriter` without allocating builder maps/sets or
 /// temporary index lists.
 EncodedCommitFrame buildSingleOpFrameBytes({
@@ -539,15 +580,30 @@ EncodedCommitFrame buildSingleOpFrameBytes({
   required int rawLength,
   required Uint8List storedBytes,
   required BinaryWriterPool writerPool,
+  int? payloadCrc32,
   WalPackLimits limits = const WalPackLimits.standard(),
 }) {
-  const indexLen = 19;
-  const dataRelOffset = 4 + indexLen;
+  const indexLen = 23;
+  const dataRelOffset = frameMetaPrefixSize + indexLen;
   final storedLen = storedBytes.length;
   final payloadLen = dataRelOffset + storedLen;
   checkFrameLimits(indexLen: indexLen, payloadLen: payloadLen, limits: limits);
+
+  final opCrc = payloadCrc32 ?? crc32c(storedBytes);
+  if (payloadCrc32 != null &&
+      codecId == codecIdNone &&
+      storedLen > copyPayloadThreshold) {
+    final currentCrc = crc32c(storedBytes);
+    if (currentCrc != payloadCrc32) {
+      throw StateError(
+        'Operation payload buffer was mutated after appendOp() before '
+        'commit completed',
+      );
+    }
+  }
+
   final totalFrameBytes = frameHeaderSize + payloadLen + frameTrailerSize;
-  final useCopy = storedLen <= 4096;
+  final useCopy = storedLen <= copyPayloadThreshold;
   final writer = writerPool.acquireInstance(
     useCopy ? totalFrameBytes : frameHeaderSize + dataRelOffset + 16,
   );
@@ -568,15 +624,24 @@ EncodedCommitFrame buildSingleOpFrameBytes({
     writer
       ..writeUint32(headerCrc, .little)
       ..writeUint32(indexLen, .little)
+      ..writeUint32(0, .little) // metaCrc32 backpatched below
       ..writeUint8(1)
       ..writeUint16(opType, .little)
       ..writeUint8(codecId)
       ..writeUint8(flags)
       ..writeUint32(storedLen, .little)
       ..writeUint32(rawLength, .little)
+      ..writeUint32(opCrc, .little)
       ..writeUint32(dataRelOffset, .little)
       ..writeUint8(0)
       ..writeUint8(0);
+
+    final metaCrc = crc32c(
+      writer.toBytes(),
+      frameHeaderSize + frameMetaPrefixSize,
+      frameHeaderSize + dataRelOffset,
+    );
+    backpatchUint32Le(writer, frameHeaderSize + 4, metaCrc);
 
     final List<Uint8List> segments;
     if (useCopy) {
@@ -602,7 +667,8 @@ EncodedCommitFrame buildSingleOpFrameBytes({
         frameHeaderSize + dataRelOffset,
       );
       var crcAcc = crc32cUpdate(crc32cInitial, metaView);
-      crcAcc = crc32cUpdate(crcAcc, storedBytes);
+      crcAcc =
+          crc32cCombine(crc32cFinalize(crcAcc), opCrc, storedLen) ^ 0xFFFFFFFF;
       final payloadCrc = crc32cFinalize(crcAcc);
 
       writer
@@ -621,6 +687,7 @@ EncodedCommitFrame buildSingleOpFrameBytes({
       flags: flags,
       storedLength: storedLen,
       rawLength: rawLength,
+      payloadCrc32: opCrc,
       fileOffset: fileOffset + frameHeaderSize + dataRelOffset,
     );
 
@@ -639,6 +706,50 @@ EncodedCommitFrame buildSingleOpFrameBytes({
   } finally {
     writerPool.releaseInstance(writer);
   }
+}
+
+/// Encodes a skippable WAL frame (`frameType >= 0x80`) that older v2 readers
+/// verify and skip cleanly while advancing [seq].
+Uint8List buildSkippableFrameBytes({
+  required int seq,
+  int frameType = frameTypeSkippableNoOp,
+  int flags = 0,
+  Uint8List? payload,
+}) {
+  if ((frameType & frameTypeSkippableBit) == 0) {
+    throw ArgumentError.value(
+      frameType,
+      'frameType',
+      'Skippable frameType must set bit 0x80',
+    );
+  }
+  final body = payload ?? Uint8List(0);
+  final w =
+      BinaryWriter(
+          initialBufferSize: frameHeaderSize + body.length + frameTrailerSize,
+        )
+        ..writeUint8(walHeaderMagic0)
+        ..writeUint8(walHeaderMagic1)
+        ..writeUint8(walHeaderMagic2)
+        ..writeUint8(walHeaderMagic3)
+        ..writeUint8(frameType)
+        ..writeUint8(flags)
+        ..writeUint16(0, .little);
+  writeSafeUint64(w, seq);
+  w.writeUint32(body.length, .little);
+  final headerCrc = crc32c(w.toBytes(), 0, 20);
+  w.writeUint32(headerCrc, .little);
+  if (body.isNotEmpty) {
+    w.writeBytes(body);
+  }
+  final payloadCrc = crc32c(body);
+  w
+    ..writeUint32(payloadCrc, .little)
+    ..writeUint8(walTrailerMagic0)
+    ..writeUint8(walTrailerMagic1)
+    ..writeUint8(walTrailerMagic2)
+    ..writeUint8(walTrailerMagic3);
+  return w.takeBytes(copy: true);
 }
 
 /// Validates and decodes a 24-byte WAL frame header.
@@ -674,9 +785,10 @@ ParsedFrameHeader? tryParseFrameHeader(Uint8List bytes) {
   int seq;
   try {
     seq = readSafeUint64(r);
-  } on WalPackCorruptException {
+  } on WalPackUnsupportedException {
     // CRC-valid but unrepresentable on this platform (JS 53-bit): report it
-    // as an intact-but-invalid header so it is never mistaken for a torn tail.
+    // as an intact-but-unsupported header so it is never mistaken for a torn
+    // tail.
     seq = -1;
   }
   final payloadLen = r.readUint32(.little);
@@ -690,22 +802,33 @@ ParsedFrameHeader? tryParseFrameHeader(Uint8List bytes) {
   );
 }
 
-/// Returns a description of why an intact (CRC-valid) [header] is not a
-/// supported `txBatch` frame, or `null` if it is valid.
-String? validateFrameHeader(ParsedFrameHeader header) {
-  if (header.frameType != frameTypeTxBatch) {
+/// Returns a description if an intact (CRC-valid) [header] requires a feature
+/// or integer range not supported by this reader/platform, or `null` if
+/// supported.
+String? unsupportedFrameHeaderReason(ParsedFrameHeader header) {
+  final isSkippable = (header.frameType & frameTypeSkippableBit) != 0;
+  if (header.frameType != frameTypeTxBatch && !isSkippable) {
     return 'unsupported frame type ${header.frameType}';
   }
-  if ((header.flags & ~frameFlagsKnownMask) != 0) {
-    return 'unknown frame flags 0x${header.flags.toRadixString(16)}';
+  if ((header.flags & frameIncompatFlagsMask) != 0) {
+    return 'unsupported incompatible frame flags '
+        '0x${header.flags.toRadixString(16)}';
   }
-  if (header.payloadLen < 4) {
-    return 'payload length ${header.payloadLen} < 4';
+  if (header.seq == -1) {
+    return 'frame seq exceeds JavaScript 53-bit safe integer range';
+  }
+  return null;
+}
+
+/// Returns a description of why an intact, supported [header] is structurally
+/// corrupt, or `null` if it is valid.
+String? validateFrameHeader(ParsedFrameHeader header) {
+  final isSkippable = (header.frameType & frameTypeSkippableBit) != 0;
+  if (!isSkippable && header.payloadLen < frameMetaPrefixSize) {
+    return 'payload length ${header.payloadLen} < $frameMetaPrefixSize';
   }
   if (header.seq < 1) {
-    return header.seq == -1
-        ? 'seq not representable on this platform'
-        : 'invalid seq ${header.seq}';
+    return 'invalid seq ${header.seq}';
   }
   return null;
 }
@@ -738,7 +861,7 @@ DecodedFrameMetadata? tryDecodeFrameMetadata({
   int frameFlags = 0,
   WalPackLimits limits = const WalPackLimits.standard(),
 }) {
-  final dataStartRel = 4 + metaBytes.length;
+  final dataStartRel = frameMetaPrefixSize + metaBytes.length;
   if (dataStartRel > payloadLen) {
     return null;
   }
@@ -756,6 +879,7 @@ DecodedFrameMetadata? tryDecodeFrameMetadata({
       final flags = r.readUint8();
       final storedLen = r.readUint32(.little);
       final rawLen = r.readUint32(.little);
+      final payloadCrc32 = r.readUint32(.little);
       final relOffset = r.readUint32(.little);
       if (rawLen > limits.maxChunkRawBytes ||
           relOffset < dataStartRel ||
@@ -769,6 +893,7 @@ DecodedFrameMetadata? tryDecodeFrameMetadata({
           flags: flags,
           storedLength: storedLen,
           rawLength: rawLen,
+          payloadCrc32: payloadCrc32,
           fileOffset: payloadStartInFile + relOffset,
         ),
       );
@@ -785,6 +910,12 @@ DecodedFrameMetadata? tryDecodeFrameMetadata({
       final kind = r.readUint8();
       final codecId = r.readUint8();
       final flags = r.readUint16(.little);
+      if ((flags & chunkSystemFlagsMask) != 0) {
+        throw WalPackUnsupportedException(
+          'WAL chunk "$key" uses unsupported system flags '
+          '0x${flags.toRadixString(16)}',
+        );
+      }
       final storedLen = r.readUint32(.little);
       final rawLen = r.readUint32(.little);
       final payloadCrc32 = r.readUint32(.little);
@@ -876,6 +1007,14 @@ DecodedFrameMetadata? tryDecodeFrameMetadata({
       putIndexes = Map<String, ChunkIndexData>.unmodifiable(parsedIndexes);
     }
 
+    if ((frameFlags & frameFlagHasExtension) != 0) {
+      final extLen = r.readVarUint();
+      if (extLen < 0 || extLen > r.availableBytes) {
+        return null;
+      }
+      r.skip(extLen);
+    }
+
     if (r.availableBytes != 0) {
       return null;
     }
@@ -886,6 +1025,8 @@ DecodedFrameMetadata? tryDecodeFrameMetadata({
       deletedKeys: List<String>.unmodifiable(deletes),
       putIndexes: putIndexes,
     );
+  } on WalPackUnsupportedException {
+    rethrow;
   } on Object {
     return null;
   }

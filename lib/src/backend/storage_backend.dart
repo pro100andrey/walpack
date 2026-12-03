@@ -72,6 +72,22 @@ abstract interface class TransientHandleStorageBackend
   bool get reopensOnEachAccess;
 }
 
+/// Optional capability for backends that expose hooks immediately before and
+/// immediately after the atomic replacement (`rename()` / buffer swap) commits.
+///
+/// Used by `WalPack` to implement two-phase lock-file generation updates and
+/// detect post-swap failures cleanly without breaking existing [StorageBackend]
+/// implementations.
+abstract interface class AtomicSwapLifecycleBackend implements StorageBackend {
+  /// Like [atomicReplace], invoking [onBeforeSwap] right before the atomic
+  /// swap executes and [onAfterSwap] immediately after the swap succeeds.
+  Future<void> atomicReplaceWithHooks(
+    Future<void> Function(StorageBackend temp) buildTemp, {
+    void Function()? onBeforeSwap,
+    void Function()? onAfterSwap,
+  });
+}
+
 /// Inter-process / inter-handle concurrency locking abstraction.
 ///
 /// Note that [withSharedLock] and [withExclusiveLock] may be called
@@ -100,6 +116,20 @@ abstract interface class GenerationAwareLockStrategy implements LockStrategy {
   /// Stores [generation] inside the lock descriptor, callable while holding
   /// [withExclusiveLock].
   void writeGenerationSync(int generation);
+}
+
+/// Optional [GenerationAwareLockStrategy] capability that records both the
+/// committed compaction generation and an in-flight pending generation in the
+/// lock descriptor so peers recover cleanly even if a process is killed between
+/// `rename()` and updating the lock file.
+abstract interface class TwoPhaseGenerationLockStrategy
+    implements GenerationAwareLockStrategy {
+  /// Reads both committed and pending generations while holding a lock.
+  ({int committed, int pending}) readGenerationStateSync();
+
+  /// Stores both [committed] and [pending] generations while holding an
+  /// exclusive lock.
+  void writeGenerationStateSync({required int committed, required int pending});
 }
 
 /// No-op [LockStrategy] for single-process, in-memory, or read-only containers.

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:test/test.dart';
+import 'package:walpack/src/format/constants.dart';
 import 'package:walpack/walpack.dart';
 
 Uint8List _utf8(String s) => Uint8List.fromList(utf8.encode(s));
@@ -51,8 +52,8 @@ void main() {
         // - Exact frame boundaries
         // - Every single byte inside Frame 1 & Frame 3
         // - Sampled offsets across the 80 KiB Frame 2 body + all header/trailer bytes
-        final testOffsets = <int>{64};
-        for (var o = 64; o <= frameEndOffsets[0]; o++) {
+        final testOffsets = <int>{superblockSize};
+        for (var o = superblockSize; o <= frameEndOffsets[0]; o++) {
           testOffsets.add(o);
         }
         for (var o = frameEndOffsets[0]; o < frameEndOffsets[0] + 64; o++) {
@@ -85,7 +86,7 @@ void main() {
 
           expect(recovered.lastSeq, expectedSeq, reason: 'cut=$cut');
           final expectedEnd = expectedSeq == 0
-              ? 64
+              ? superblockSize
               : frameEndOffsets[expectedSeq - 1];
           expect(recovered.stats.totalBytes, expectedEnd, reason: 'cut=$cut');
           expect(

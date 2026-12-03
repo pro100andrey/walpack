@@ -5,9 +5,11 @@ import 'dart:typed_data';
 import 'package:walpack/src/format/safe_uint64.dart';
 import 'package:walpack/walpack.dart';
 
+const bool _isJs = identical(0, 0.0);
+
 void _expect(bool condition, String message) {
   if (!condition) {
-    throw StateError('JS runtime check failed: $message');
+    throw StateError('Runtime check failed: $message');
   }
 }
 
@@ -26,7 +28,7 @@ void _expectBytesEqual(Uint8List actual, Uint8List expected, String label) {
 }
 
 Future<void> main() async {
-  // 1. Integrity vectors in JS (CRC32-C & XXH32)
+  // 1. Integrity vectors (CRC32-C & XXH32)
   _expect(crc32c(Uint8List(0)) == 0x00000000, 'crc32c empty');
   _expect(
     crc32c(Uint8List.fromList(utf8.encode('123456789'))) == 0xE3069283,
@@ -43,8 +45,9 @@ Future<void> main() async {
   _expect(
     crc32cCombine(crc32c(combineA), crc32c(combineB), combineB.length) ==
         crc32c(combineAll),
-    'crc32cCombine JS parity',
+    'crc32cCombine parity',
   );
+
   final signedWriter = BinaryWriter();
   const signedSamples = [
     -9007199254740991,
@@ -58,39 +61,73 @@ Future<void> main() async {
   }
   final signedReader = BinaryReader(signedWriter.takeBytes());
   for (final expected in signedSamples) {
-    _expect(readSafeInt64(signedReader) == expected, 'safeInt64 JS $expected');
+    _expect(readSafeInt64(signedReader) == expected, 'safeInt64 $expected');
   }
 
   final unsignedWriter = BinaryWriter();
-  const maxSafeJsUint = 9007199254740991;
-  writeSafeUint64(unsignedWriter, maxSafeJsUint);
+  writeSafeUint64(unsignedWriter, maxJsSafeInteger);
   final unsignedReader = BinaryReader(unsignedWriter.takeBytes());
   _expect(
-    readSafeUint64(unsignedReader) == maxSafeJsUint,
-    'safeUint64 max safe int in JS',
+    readSafeUint64(unsignedReader) == maxJsSafeInteger,
+    'safeUint64 max safe int',
   );
-  var uintOverflowCaught = false;
-  try {
-    writeSafeUint64(BinaryWriter(), maxSafeJsUint + 2);
-  } on Object catch (error) {
-    uintOverflowCaught = error is RangeError;
-  }
-  _expect(uintOverflowCaught, 'writeSafeUint64 rejects > 2^53 - 1 in JS');
 
-  var uintReadOverflowCaught = false;
-  try {
-    readSafeUint64(
-      BinaryReader(Uint8List.fromList([0, 0, 0, 0, 0, 0, 0x20, 0])),
+  if (_isJs) {
+    // JS-only 53-bit IEEE-754 bounds checks.
+    var uintOverflowCaught = false;
+    try {
+      writeSafeUint64(BinaryWriter(), maxJsSafeInteger + 2);
+    } on Object catch (error) {
+      uintOverflowCaught = error is RangeError;
+    }
+    _expect(uintOverflowCaught, 'writeSafeUint64 rejects > 2^53 - 1 in JS');
+
+    var uintReadOverflowCaught = false;
+    try {
+      readSafeUint64(
+        BinaryReader(Uint8List.fromList([0, 0, 0, 0, 0, 0, 0x20, 0])),
+      );
+    } on WalPackUnsupportedException {
+      uintReadOverflowCaught = true;
+    }
+    _expect(
+      uintReadOverflowCaught,
+      'readSafeUint64 throws WalPackUnsupportedException > 2^53 - 1 in JS',
     );
-  } on WalPackCorruptException {
-    uintReadOverflowCaught = true;
-  }
-  _expect(
-    uintReadOverflowCaught,
-    'readSafeUint64 rejects > 2^53 - 1 in JS',
-  );
+  } else {
+    // Native VM / WASM: full 64-bit signed int roundtrip + webSafeIntegers guard.
+    const big64 = 1 << 60;
+    final bigPack = await WalPack.inMemory();
+    await bigPack.putChunk(
+      'b64',
+      Uint8List.fromList([1, 2, 3]),
+      intIndexes: const {'v': big64},
+    );
+    await bigPack.compact();
+    _expect(
+      bigPack.queryIntIndex('v', min: big64 - 1).single == 'b64',
+      '64-bit int index in VM/WASM',
+    );
+    await bigPack.close();
 
-  // 2. LZ4 roundtrip (empty, RLE, structured 64 KiB, random) in JS
+    final strictPack = await WalPack.inMemory(
+      options: const WalPackOptions(webSafeIntegers: true),
+    );
+    var webSafeCaught = false;
+    try {
+      await strictPack.putChunk(
+        'over',
+        Uint8List.fromList([1]),
+        intIndexes: const {'v': maxJsSafeInteger + 1},
+      );
+    } on Object catch (error) {
+      webSafeCaught = error is ArgumentError;
+    }
+    _expect(webSafeCaught, 'webSafeIntegers rejects > 2^53 - 1 in VM/WASM');
+    await strictPack.close();
+  }
+
+  // 2. LZ4 roundtrip (empty, RLE, structured 64 KiB, random)
   final lz4 = Lz4BlockCodec();
   final rle = Uint8List.fromList(List<int>.filled(8192, 0x41));
   _expectBytesEqual(lz4.decode(lz4.encode(rle), rle.length), rle, 'lz4 RLE');
@@ -114,7 +151,7 @@ Future<void> main() async {
     'lz4 random',
   );
 
-  // 3. WalPack in-memory CRUD + pro_binary + compaction + FaultInjection in JS
+  // 3. WalPack in-memory CRUD + pro_binary + compaction + FaultInjection
   final inner = MemoryStorageBackend();
   final faulty = FaultInjectionBackend(inner);
   final pack = await WalPack.open(
@@ -133,10 +170,11 @@ Future<void> main() async {
         (w) {
           w
             ..writeVarString('RootFrame')
-            ..writeVarUint(9007199254740991) // 2^53 - 1 JS safe integer
-            ..writeFloat64(123.75);
+            ..writeVarUint(0x7FFFFFFF);
+          writeSafeUint64(w, maxJsSafeInteger);
+          w.writeFloat64(123.75);
         },
-        intIndexes: const {'score': -42, 'cat': 7},
+        intIndexes: const {'score': -42, 'cat': 7, 'max53': maxJsSafeInteger},
         stringIndexes: const {'tag': 'js/root'},
       )
       ..putChunk('page/repeated', structured, codecId: codecIdLz4)
@@ -145,7 +183,7 @@ Future<void> main() async {
 
   await pack.appendOp(opType: 2, payload: Uint8List.fromList([10, 11]));
 
-  // Trigger simulated ENOSPC failure & rollback inside JS runtime
+  // Trigger simulated ENOSPC failure & rollback
   faulty.failAfterBytesInNextWrite = 11;
   var caught = false;
   try {
@@ -163,13 +201,15 @@ Future<void> main() async {
     'node/root',
     (r) => (
       name: r.readVarString(),
-      bigInt: r.readVarUint(),
+      var32: r.readVarUint(),
+      bigInt: readSafeUint64(r),
       numVal: r.readFloat64(),
     ),
   );
   _expect(decodedRoot != null, 'root present');
   _expect(decodedRoot!.name == 'RootFrame', 'root name');
-  _expect(decodedRoot.bigInt == 9007199254740991, '53-bit varint');
+  _expect(decodedRoot.var32 == 0x7FFFFFFF, '32-bit varint');
+  _expect(decodedRoot.bigInt == maxJsSafeInteger, '53-bit safeUint64');
   _expect(decodedRoot.numVal == 123.75, 'float64');
 
   final restoredPage = await pack.readChunk('page/repeated');
@@ -180,23 +220,28 @@ Future<void> main() async {
     'missing',
   ]);
   _expect(batch.length == 2, 'readChunks batch count');
-  _expect(
-    pack.keysWithPrefix('node/').length == 1,
-    'keysWithPrefix in JS',
-  );
+  _expect(pack.keysWithPrefix('node/').length == 1, 'keysWithPrefix');
   _expect(
     pack.queryIntIndex('score', min: -100, max: 0).single == 'node/root',
-    'queryIntIndex in JS',
+    'queryIntIndex',
+  );
+  _expect(
+    pack.queryIntIndex('max53', min: maxJsSafeInteger).single == 'node/root',
+    'queryIntIndex max53',
   );
   _expect(
     pack.queryStringIndex('tag', prefix: 'js/').single == 'node/root',
-    'queryStringIndex in JS',
+    'queryStringIndex',
   );
 
   final ops = await pack.readOps();
   _expect(ops.length == 1 && ops.single.opType == 2, 'retained op');
 
   final report = await pack.verifyIntegrity();
-  _expect(report.isValid, 'verifyIntegrity in JS: ${report.errors}');
+  _expect(report.isValid, 'verifyIntegrity: ${report.errors}');
   await pack.close();
+
+  // CLI verification script reports completion to stdout.
+  // ignore: avoid_print
+  print('${_isJs ? "JS" : "WASM/VM"} runtime verification passed!');
 }

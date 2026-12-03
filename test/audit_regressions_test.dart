@@ -81,8 +81,8 @@ void main() {
           limits: WalPackLimits(maxFramePayloadBytes: 100),
         ),
       );
-      expect(
-        () => pack.appendOp(opType: 1, payload: _blob(200, 1)),
+      await expectLater(
+        pack.appendOp(opType: 1, payload: _blob(200, 1)),
         throwsArgumentError,
       );
       await pack.close();
@@ -128,7 +128,7 @@ void main() {
       final backend = MemoryStorageBackend.fromBytes(bytes);
       await expectLater(
         WalPack.open(backend: backend),
-        throwsA(isA<WalPackCorruptException>()),
+        throwsA(isA<WalPackUnsupportedException>()),
       );
       expect(await backend.length(), bytes.length);
     });
@@ -314,9 +314,11 @@ void main() {
 
     test('decodeSuperblock rejects a negative (>= 2^63) baseSeq', () {
       final bytes = encodeSuperblock(Superblock.initial())
-        ..fillRange(48, 56, 0xFF);
-      final crc = crc32c(bytes, 0, 60);
-      ByteData.sublistView(bytes).setUint32(60, crc, Endian.little);
+        ..fillRange(56, 64, 0xFF);
+      final crc = crc32c(bytes, 0, superblockCrcOffset);
+      ByteData.sublistView(
+        bytes,
+      ).setUint32(superblockCrcOffset, crc, Endian.little);
       expect(
         () => decodeSuperblock(bytes),
         throwsA(isA<WalPackCorruptException>()),

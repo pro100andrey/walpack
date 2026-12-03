@@ -49,10 +49,10 @@ void main() {
   });
 
   group('Superblock', () {
-    test('roundtrips 64-byte header and detects corruption/mismatch', () {
+    test('roundtrips 128-byte header and detects corruption/mismatch', () {
       const sb = Superblock(
         formatVersion: walPackFormatVersion,
-        flags: 0,
+        compatFlags: 0,
         appId: 'PICO',
         generation: 12,
         tocOffset: 4096,
@@ -70,6 +70,7 @@ void main() {
       expect(decoded.formatVersion, sb.formatVersion);
       expect(decoded.flags, sb.flags);
       expect(decoded.appId, 'PICO');
+      expect(decoded.indexLength, 0);
       expect(decoded.indexCrc32, 0);
       expect(decoded.hasBaseIndex, isFalse);
       expect(decoded.generation, 12);
@@ -82,8 +83,9 @@ void main() {
 
       const indexedSb = Superblock(
         formatVersion: walPackFormatVersion,
-        flags: superblockFlagHasBaseIndex,
+        compatFlags: superblockFlagHasBaseIndex,
         appId: 'INDX',
+        indexLength: 256,
         indexCrc32: 0x11223344,
         generation: 3,
         tocOffset: 4096,
@@ -137,7 +139,7 @@ void main() {
           key: 'page/главная_🎨',
           kind: chunkKindBlob,
           codecId: codecIdLz4,
-          flags: 0xFFFF,
+          flags: maxChunkFlags,
           offset: 1024,
           storedLength: 2048,
           rawLength: 16384,
@@ -177,6 +179,7 @@ void main() {
             flags: 2,
             codecId: codecIdNone,
             rawLength: opBytes.length,
+            payloadCrc32: crc32c(opBytes),
             storedBytes: opBytes,
           ),
         ],
@@ -282,6 +285,7 @@ void main() {
                 flags: 2,
                 codecId: codecIdNone,
                 rawLength: payload.length,
+                payloadCrc32: crc32c(payload),
                 storedBytes: payload,
               ),
             ],
@@ -322,8 +326,9 @@ void main() {
         final memEmptyWithIdx = MemoryStorageBackend();
         final badSb1 = Superblock(
           formatVersion: walPackFormatVersion,
-          flags: superblockFlagHasBaseIndex,
+          compatFlags: superblockFlagHasBaseIndex,
           appId: null,
+          indexLength: baseIdxBytes.length,
           indexCrc32: crc32c(baseIdxBytes),
           generation: 1,
           tocOffset: superblockSize,

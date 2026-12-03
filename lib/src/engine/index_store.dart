@@ -1,13 +1,14 @@
 import '../format/secondary_index.dart';
 
-const _mergeThreshold = 256;
+const _pendingThreshold = 256;
+const _minBaseMergeThreshold = 2048;
 
-/// Mutation-path merge trigger: grows with the base so bulk inserts cost
-/// amortized O(1) per key instead of O(N / 256). Queries still merge once the
-/// overlay exceeds [_mergeThreshold], so read cost stays bounded.
-int _putThreshold(int baseLen) {
+/// Base-tier compaction trigger: scales with the base array so neither bulk
+/// writes nor interleaved write+query workloads incur O(N) base rebuilds every
+/// 256 mutations.
+int _baseMergeThreshold(int baseLen) {
   final scaled = baseLen >> 2;
-  return scaled > _mergeThreshold ? scaled : _mergeThreshold;
+  return scaled > _minBaseMergeThreshold ? scaled : _minBaseMergeThreshold;
 }
 
 /// Returns the smallest index `i` in `0..list.length` such that `list[i]` is
@@ -75,12 +76,14 @@ final class SortedKeyIndex {
   }
 
   List<String> _baseKeys;
+  List<String> _deltaKeys = const [];
   final Set<String> _pendingAdded = {};
   final Set<String> _deletedKeys = {};
+  List<String>? _sortedPendingCache;
 
-  int _indexInBase(String key) {
-    final idx = _lowerBound(_baseKeys, key, _compareStrings);
-    if (idx < _baseKeys.length && _baseKeys[idx] == key) {
+  int _indexInSorted(List<String> list, String key) {
+    final idx = _lowerBound(list, key, _compareStrings);
+    if (idx < list.length && list[idx] == key) {
       return idx;
     }
     return -1;
@@ -88,55 +91,163 @@ final class SortedKeyIndex {
 
   /// Inserts or un-deletes [key].
   void add(String key) {
-    if (_indexInBase(key) >= 0) {
-      _deletedKeys.remove(key);
-      _pendingAdded.remove(key);
+    _deletedKeys.remove(key);
+    if (_indexInSorted(_baseKeys, key) >= 0 ||
+        _indexInSorted(_deltaKeys, key) >= 0) {
+      if (_pendingAdded.remove(key)) {
+        _sortedPendingCache = null;
+      }
       return;
     }
-    _deletedKeys.remove(key);
-    _pendingAdded.add(key);
-    if (_pendingAdded.length + _deletedKeys.length >=
-        _putThreshold(_baseKeys.length)) {
-      _compactPending();
+    if (_pendingAdded.add(key)) {
+      _sortedPendingCache = null;
+    }
+    if (_pendingAdded.length >= _pendingThreshold) {
+      _flushPendingToDelta();
     }
   }
 
   /// Marks [key] removed.
   void remove(String key) {
-    _pendingAdded.remove(key);
-    if (_indexInBase(key) >= 0) {
+    if (_pendingAdded.remove(key)) {
+      _sortedPendingCache = null;
+    }
+    if (_indexInSorted(_baseKeys, key) >= 0 ||
+        _indexInSorted(_deltaKeys, key) >= 0) {
       _deletedKeys.add(key);
-      if (_pendingAdded.length + _deletedKeys.length >=
-          _putThreshold(_baseKeys.length)) {
-        _compactPending();
+      if (_deltaKeys.length + _deletedKeys.length >=
+          _baseMergeThreshold(_baseKeys.length)) {
+        _compactAll();
       }
     }
   }
 
-  void _compactPending() {
-    if (_pendingAdded.isEmpty && _deletedKeys.isEmpty) {
+  void _flushPendingToDelta() {
+    if (_pendingAdded.isEmpty) {
       return;
     }
-    final sortedPending = _pendingAdded.toList()..sort();
+    final sortedPending =
+        _sortedPendingCache ?? (_pendingAdded.toList()..sort());
+    _sortedPendingCache = null;
+    if (_deltaKeys.isEmpty) {
+      _deltaKeys = sortedPending;
+    } else {
+      final merged = <String>[];
+      var i = 0;
+      var j = 0;
+      final dLen = _deltaKeys.length;
+      final pLen = sortedPending.length;
+      while (i < dLen && j < pLen) {
+        final d = _deltaKeys[i];
+        if (_deletedKeys.contains(d)) {
+          _deletedKeys.remove(d);
+          i++;
+          continue;
+        }
+        final p = sortedPending[j];
+        final cmp = d.compareTo(p);
+        if (cmp < 0) {
+          merged.add(d);
+          i++;
+        } else if (cmp > 0) {
+          merged.add(p);
+          j++;
+        } else {
+          merged.add(d);
+          i++;
+          j++;
+        }
+      }
+      while (i < dLen) {
+        final d = _deltaKeys[i++];
+        if (_deletedKeys.contains(d)) {
+          _deletedKeys.remove(d);
+        } else {
+          merged.add(d);
+        }
+      }
+      while (j < pLen) {
+        merged.add(sortedPending[j++]);
+      }
+      _deltaKeys = merged;
+    }
+    _pendingAdded.clear();
+
+    if (_deltaKeys.length + _deletedKeys.length >=
+        _baseMergeThreshold(_baseKeys.length)) {
+      _compactAll();
+    }
+  }
+
+  void _compactAll() {
+    if (_pendingAdded.isEmpty && _deltaKeys.isEmpty && _deletedKeys.isEmpty) {
+      return;
+    }
+    if (_pendingAdded.isNotEmpty) {
+      final sortedPending = _pendingAdded.toList()..sort();
+      if (_deltaKeys.isEmpty) {
+        _deltaKeys = sortedPending;
+      } else {
+        final tmp = <String>[];
+        var i = 0;
+        var j = 0;
+        while (i < _deltaKeys.length && j < sortedPending.length) {
+          final d = _deltaKeys[i];
+          if (_deletedKeys.contains(d)) {
+            i++;
+            continue;
+          }
+          final p = sortedPending[j];
+          final cmp = d.compareTo(p);
+          if (cmp < 0) {
+            tmp.add(d);
+            i++;
+          } else if (cmp > 0) {
+            tmp.add(p);
+            j++;
+          } else {
+            tmp.add(d);
+            i++;
+            j++;
+          }
+        }
+        while (i < _deltaKeys.length) {
+          final d = _deltaKeys[i++];
+          if (!_deletedKeys.contains(d)) {
+            tmp.add(d);
+          }
+        }
+        while (j < sortedPending.length) {
+          tmp.add(sortedPending[j++]);
+        }
+        _deltaKeys = tmp;
+      }
+      _pendingAdded.clear();
+    }
+
     final merged = <String>[];
     var i = 0;
     var j = 0;
     final baseLen = _baseKeys.length;
-    final pendLen = sortedPending.length;
+    final deltaLen = _deltaKeys.length;
 
-    while (i < baseLen && j < pendLen) {
+    while (i < baseLen && j < deltaLen) {
       final b = _baseKeys[i];
       if (_deletedKeys.contains(b)) {
         i++;
         continue;
       }
-      final p = sortedPending[j];
-      final cmp = b.compareTo(p);
+      final d = _deltaKeys[j];
+      if (_deletedKeys.contains(d)) {
+        j++;
+        continue;
+      }
+      final cmp = b.compareTo(d);
       if (cmp < 0) {
         merged.add(b);
         i++;
       } else if (cmp > 0) {
-        merged.add(p);
+        merged.add(d);
         j++;
       } else {
         merged.add(b);
@@ -150,13 +261,18 @@ final class SortedKeyIndex {
         merged.add(b);
       }
     }
-    while (j < pendLen) {
-      merged.add(sortedPending[j++]);
+    while (j < deltaLen) {
+      final d = _deltaKeys[j++];
+      if (!_deletedKeys.contains(d)) {
+        merged.add(d);
+      }
     }
 
     _baseKeys = merged;
+    _deltaKeys = const [];
     _pendingAdded.clear();
     _deletedKeys.clear();
+    _sortedPendingCache = null;
   }
 
   /// Returns all live keys starting with [prefix] in sorted order.
@@ -184,8 +300,8 @@ final class SortedKeyIndex {
     if (limit != null && limit <= 0) {
       return const [];
     }
-    if (_pendingAdded.length + _deletedKeys.length >= _mergeThreshold) {
-      _compactPending();
+    if (_pendingAdded.isNotEmpty && _deltaKeys.isEmpty) {
+      _flushPendingToDelta();
     }
 
     var baseStart = 0;
@@ -204,7 +320,7 @@ final class SortedKeyIndex {
       baseEnd = baseStart;
     }
 
-    if (_pendingAdded.isEmpty && _deletedKeys.isEmpty) {
+    if (_deltaKeys.isEmpty && _deletedKeys.isEmpty && _pendingAdded.isEmpty) {
       var count = baseEnd - baseStart;
       if (count <= 0) {
         return const [];
@@ -217,63 +333,84 @@ final class SortedKeyIndex {
       );
     }
 
-    final pendingMatches = <String>[];
-    for (final k in _pendingAdded) {
-      if (start != null) {
-        final c = k.compareTo(start);
-        if (includeStart ? c < 0 : c <= 0) {
-          continue;
-        }
-      }
-      if (end != null) {
-        final c = k.compareTo(end);
-        if (includeEnd ? c > 0 : c >= 0) {
-          continue;
-        }
-      }
-      pendingMatches.add(k);
+    var deltaStart = 0;
+    if (start != null) {
+      deltaStart = includeStart
+          ? _lowerBound(_deltaKeys, start, _compareStrings)
+          : _upperBound(_deltaKeys, start, _compareStrings);
     }
-    pendingMatches.sort();
+    var deltaEnd = _deltaKeys.length;
+    if (end != null) {
+      deltaEnd = includeEnd
+          ? _upperBound(_deltaKeys, end, _compareStrings)
+          : _lowerBound(_deltaKeys, end, _compareStrings);
+    }
+    if (deltaEnd < deltaStart) {
+      deltaEnd = deltaStart;
+    }
+
+    final pend = _pendingAdded.isEmpty
+        ? const <String>[]
+        : (_sortedPendingCache ??= (_pendingAdded.toList()..sort()));
+    var pendStart = 0;
+    if (start != null && pend.isNotEmpty) {
+      pendStart = includeStart
+          ? _lowerBound(pend, start, _compareStrings)
+          : _upperBound(pend, start, _compareStrings);
+    }
+    var pendEnd = pend.length;
+    if (end != null && pend.isNotEmpty) {
+      pendEnd = includeEnd
+          ? _upperBound(pend, end, _compareStrings)
+          : _lowerBound(pend, end, _compareStrings);
+    }
+    if (pendEnd < pendStart) {
+      pendEnd = pendStart;
+    }
 
     final result = <String>[];
     var i = baseStart;
-    var j = 0;
-    final pendLen = pendingMatches.length;
+    var j = deltaStart;
+    var k = pendStart;
 
-    while (i < baseEnd && j < pendLen) {
-      final b = _baseKeys[i];
-      if (_deletedKeys.contains(b)) {
+    while (true) {
+      while (i < baseEnd && _deletedKeys.contains(_baseKeys[i])) {
         i++;
-        continue;
       }
-      final p = pendingMatches[j];
-      final cmp = b.compareTo(p);
-      if (cmp <= 0) {
-        result.add(b);
-        i++;
-        if (cmp == 0) {
-          j++;
-        }
-      } else {
-        result.add(p);
+      while (j < deltaEnd && _deletedKeys.contains(_deltaKeys[j])) {
         j++;
       }
-      if (limit != null && result.length >= limit) {
-        return List<String>.unmodifiable(result);
+      final hasB = i < baseEnd;
+      final hasD = j < deltaEnd;
+      final hasP = k < pendEnd;
+      if (!hasB && !hasD && !hasP) {
+        break;
       }
-    }
-    while (i < baseEnd) {
-      final b = _baseKeys[i++];
-      if (_deletedKeys.contains(b)) {
-        continue;
+
+      late String minKey;
+      var found = false;
+      if (hasB) {
+        minKey = _baseKeys[i];
+        found = true;
       }
-      result.add(b);
-      if (limit != null && result.length >= limit) {
-        return List<String>.unmodifiable(result);
+      if (hasD && (!found || _deltaKeys[j].compareTo(minKey) < 0)) {
+        minKey = _deltaKeys[j];
+        found = true;
       }
-    }
-    while (j < pendLen) {
-      result.add(pendingMatches[j++]);
+      if (hasP && (!found || pend[k].compareTo(minKey) < 0)) {
+        minKey = pend[k];
+      }
+
+      if (hasB && _baseKeys[i] == minKey) {
+        i++;
+      }
+      if (hasD && _deltaKeys[j] == minKey) {
+        j++;
+      }
+      if (hasP && pend[k] == minKey) {
+        k++;
+      }
+      result.add(minKey);
       if (limit != null && result.length >= limit) {
         break;
       }
@@ -292,30 +429,43 @@ sealed class _SortedFieldIndex<V> {
   List<V> _baseValues;
   List<String> _baseKeys;
 
-  final Set<String> _deletedKeys = {};
+  List<V> _deltaValues = const [];
+  List<String> _deltaKeys = const [];
+
+  final Set<String> _baseDeleted = {};
+  final Set<String> _deltaDeleted = {};
   final Map<String, V> _pendingByKey = {};
+  List<MapEntry<String, V>>? _sortedPendingCache;
 
   int _compare(V a, V b);
 
   void put(String key, V value) {
     if (_baseKeys.isNotEmpty) {
-      _deletedKeys.add(key);
+      _baseDeleted.add(key);
+    }
+    if (_deltaKeys.isNotEmpty) {
+      _deltaDeleted.add(key);
     }
     _pendingByKey[key] = value;
-    if (_pendingByKey.length + _deletedKeys.length >=
-        _putThreshold(_baseKeys.length)) {
-      _compactPending();
+    _sortedPendingCache = null;
+    if (_pendingByKey.length >= _pendingThreshold) {
+      _flushPendingToDelta();
     }
   }
 
   void remove(String key) {
-    _pendingByKey.remove(key);
+    if (_pendingByKey.remove(key) != null) {
+      _sortedPendingCache = null;
+    }
     if (_baseKeys.isNotEmpty) {
-      _deletedKeys.add(key);
-      if (_pendingByKey.length + _deletedKeys.length >=
-          _putThreshold(_baseKeys.length)) {
-        _compactPending();
-      }
+      _baseDeleted.add(key);
+    }
+    if (_deltaKeys.isNotEmpty) {
+      _deltaDeleted.add(key);
+    }
+    if (_deltaKeys.length + _baseDeleted.length >=
+        _baseMergeThreshold(_baseKeys.length)) {
+      _compactAll();
     }
   }
 
@@ -327,31 +477,62 @@ sealed class _SortedFieldIndex<V> {
     return k1.compareTo(k2);
   }
 
-  void _compactPending() {
-    if (_pendingByKey.isEmpty && _deletedKeys.isEmpty) {
+  int _lowerBoundEntry(List<MapEntry<String, V>> list, V target) {
+    var low = 0;
+    var high = list.length;
+    while (low < high) {
+      final mid = (low + high) >>> 1;
+      if (_compare(list[mid].value, target) < 0) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    return low;
+  }
+
+  int _upperBoundEntry(List<MapEntry<String, V>> list, V target) {
+    var low = 0;
+    var high = list.length;
+    while (low < high) {
+      final mid = (low + high) >>> 1;
+      if (_compare(list[mid].value, target) <= 0) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    return low;
+  }
+
+  void _flushPendingToDelta() {
+    if (_pendingByKey.isEmpty) {
       return;
     }
-    final pendEntries = _pendingByKey.entries.toList()
-      ..sort((a, b) => _comparePair(a.value, a.key, b.value, b.key));
+    final pendEntries =
+        _sortedPendingCache ??
+        (_pendingByKey.entries.toList()
+          ..sort((a, b) => _comparePair(a.value, a.key, b.value, b.key)));
+    _sortedPendingCache = null;
 
     final mergedVals = <V>[];
     final mergedKeys = <String>[];
     var i = 0;
     var j = 0;
-    final baseLen = _baseKeys.length;
-    final pendLen = pendEntries.length;
+    final dLen = _deltaKeys.length;
+    final pLen = pendEntries.length;
 
-    while (i < baseLen && j < pendLen) {
-      final bk = _baseKeys[i];
-      if (_deletedKeys.contains(bk)) {
+    while (i < dLen && j < pLen) {
+      final dk = _deltaKeys[i];
+      if (_deltaDeleted.contains(dk)) {
         i++;
         continue;
       }
-      final bv = _baseValues[i];
+      final dv = _deltaValues[i];
       final pe = pendEntries[j];
-      if (_comparePair(bv, bk, pe.value, pe.key) <= 0) {
-        mergedVals.add(bv);
-        mergedKeys.add(bk);
+      if (_comparePair(dv, dk, pe.value, pe.key) <= 0) {
+        mergedVals.add(dv);
+        mergedKeys.add(dk);
         i++;
       } else {
         mergedVals.add(pe.value);
@@ -359,24 +540,138 @@ sealed class _SortedFieldIndex<V> {
         j++;
       }
     }
-    while (i < baseLen) {
-      final bk = _baseKeys[i];
-      if (!_deletedKeys.contains(bk)) {
-        mergedVals.add(_baseValues[i]);
-        mergedKeys.add(bk);
+    while (i < dLen) {
+      final dk = _deltaKeys[i];
+      if (!_deltaDeleted.contains(dk)) {
+        mergedVals.add(_deltaValues[i]);
+        mergedKeys.add(dk);
       }
       i++;
     }
-    while (j < pendLen) {
+    while (j < pLen) {
       final pe = pendEntries[j++];
       mergedVals.add(pe.value);
       mergedKeys.add(pe.key);
     }
 
+    _deltaValues = mergedVals;
+    _deltaKeys = mergedKeys;
+    _deltaDeleted.clear();
+    _pendingByKey.clear();
+
+    if (_deltaKeys.length + _baseDeleted.length >=
+        _baseMergeThreshold(_baseKeys.length)) {
+      _compactAll();
+    }
+  }
+
+  void _compactAll() {
+    if (_pendingByKey.isEmpty &&
+        _deltaKeys.isEmpty &&
+        _baseDeleted.isEmpty &&
+        _deltaDeleted.isEmpty) {
+      return;
+    }
+    if (_pendingByKey.isNotEmpty) {
+      // Merge pending into delta first without recursively calling _compactAll.
+      final pendEntries = _pendingByKey.entries.toList()
+        ..sort((a, b) => _comparePair(a.value, a.key, b.value, b.key));
+      final dvOut = <V>[];
+      final dkOut = <String>[];
+      var i = 0;
+      var j = 0;
+      while (i < _deltaKeys.length && j < pendEntries.length) {
+        final dk = _deltaKeys[i];
+        if (_deltaDeleted.contains(dk)) {
+          i++;
+          continue;
+        }
+        final dv = _deltaValues[i];
+        final pe = pendEntries[j];
+        if (_comparePair(dv, dk, pe.value, pe.key) <= 0) {
+          dvOut.add(dv);
+          dkOut.add(dk);
+          i++;
+        } else {
+          dvOut.add(pe.value);
+          dkOut.add(pe.key);
+          j++;
+        }
+      }
+      while (i < _deltaKeys.length) {
+        final dk = _deltaKeys[i];
+        if (!_deltaDeleted.contains(dk)) {
+          dvOut.add(_deltaValues[i]);
+          dkOut.add(dk);
+        }
+        i++;
+      }
+      while (j < pendEntries.length) {
+        final pe = pendEntries[j++];
+        dvOut.add(pe.value);
+        dkOut.add(pe.key);
+      }
+      _deltaValues = dvOut;
+      _deltaKeys = dkOut;
+      _deltaDeleted.clear();
+      _pendingByKey.clear();
+    }
+
+    final mergedVals = <V>[];
+    final mergedKeys = <String>[];
+    var i = 0;
+    var j = 0;
+    final baseLen = _baseKeys.length;
+    final deltaLen = _deltaKeys.length;
+
+    while (i < baseLen && j < deltaLen) {
+      final bk = _baseKeys[i];
+      if (_baseDeleted.contains(bk)) {
+        i++;
+        continue;
+      }
+      final dk = _deltaKeys[j];
+      if (_deltaDeleted.contains(dk)) {
+        j++;
+        continue;
+      }
+      final bv = _baseValues[i];
+      final dv = _deltaValues[j];
+      if (_comparePair(bv, bk, dv, dk) <= 0) {
+        mergedVals.add(bv);
+        mergedKeys.add(bk);
+        i++;
+      } else {
+        mergedVals.add(dv);
+        mergedKeys.add(dk);
+        j++;
+      }
+    }
+    while (i < baseLen) {
+      final bk = _baseKeys[i];
+      if (!_baseDeleted.contains(bk)) {
+        mergedVals.add(_baseValues[i]);
+        mergedKeys.add(bk);
+      }
+      i++;
+    }
+    while (j < deltaLen) {
+      final dk = _deltaKeys[j];
+      if (!_deltaDeleted.contains(dk)) {
+        mergedVals.add(_deltaValues[j]);
+        mergedKeys.add(dk);
+      }
+      j++;
+    }
+
     _baseValues = mergedVals;
     _baseKeys = mergedKeys;
-    _deletedKeys.clear();
+    _deltaValues = const [];
+    _deltaKeys = const [];
+    _baseDeleted.clear();
+    _deltaDeleted.clear();
     _pendingByKey.clear();
+    _sortedPendingCache = null;
   }
 
   List<String> query({
@@ -389,8 +684,8 @@ sealed class _SortedFieldIndex<V> {
     if (limit != null && limit <= 0) {
       return const [];
     }
-    if (_pendingByKey.length + _deletedKeys.length >= _mergeThreshold) {
-      _compactPending();
+    if (_pendingByKey.isNotEmpty && _deltaKeys.isEmpty) {
+      _flushPendingToDelta();
     }
 
     var start = 0;
@@ -409,7 +704,7 @@ sealed class _SortedFieldIndex<V> {
       end = start;
     }
 
-    if (_pendingByKey.isEmpty && _deletedKeys.isEmpty) {
+    if (_deltaKeys.isEmpty && _baseDeleted.isEmpty && _pendingByKey.isEmpty) {
       var count = end - start;
       if (count <= 0) {
         return const [];
@@ -420,61 +715,93 @@ sealed class _SortedFieldIndex<V> {
       return List<String>.unmodifiable(_baseKeys.sublist(start, start + count));
     }
 
-    final pendingMatches = <MapEntry<String, V>>[];
-    for (final entry in _pendingByKey.entries) {
-      final v = entry.value;
-      if (min != null) {
-        final c = _compare(v, min);
-        if (includeMin ? c < 0 : c <= 0) {
-          continue;
-        }
-      }
-      if (max != null) {
-        final c = _compare(v, max);
-        if (includeMax ? c > 0 : c >= 0) {
-          continue;
-        }
-      }
-      pendingMatches.add(entry);
+    var dStart = 0;
+    if (min != null) {
+      dStart = includeMin
+          ? _lowerBound(_deltaValues, min, _compare)
+          : _upperBound(_deltaValues, min, _compare);
     }
-    pendingMatches.sort((a, b) => _comparePair(a.value, a.key, b.value, b.key));
+    var dEnd = _deltaValues.length;
+    if (max != null) {
+      dEnd = includeMax
+          ? _upperBound(_deltaValues, max, _compare)
+          : _lowerBound(_deltaValues, max, _compare);
+    }
+    if (dEnd < dStart) {
+      dEnd = dStart;
+    }
+
+    final pend = _pendingByKey.isEmpty
+        ? List<MapEntry<String, V>>.empty()
+        : (_sortedPendingCache ??= (_pendingByKey.entries.toList()
+            ..sort((a, b) => _comparePair(a.value, a.key, b.value, b.key))));
+    var pStart = 0;
+    if (min != null && pend.isNotEmpty) {
+      pStart = includeMin
+          ? _lowerBoundEntry(pend, min)
+          : _upperBoundEntry(pend, min);
+    }
+    var pEnd = pend.length;
+    if (max != null && pend.isNotEmpty) {
+      pEnd = includeMax
+          ? _upperBoundEntry(pend, max)
+          : _lowerBoundEntry(pend, max);
+    }
+    if (pEnd < pStart) {
+      pEnd = pStart;
+    }
 
     final result = <String>[];
     var i = start;
-    var j = 0;
-    final pendLen = pendingMatches.length;
+    var j = dStart;
+    var k = pStart;
 
-    while (i < end && j < pendLen) {
-      final bk = _baseKeys[i];
-      if (_deletedKeys.contains(bk)) {
+    while (true) {
+      while (i < end && _baseDeleted.contains(_baseKeys[i])) {
         i++;
-        continue;
       }
-      final bv = _baseValues[i];
-      final pe = pendingMatches[j];
-      if (_comparePair(bv, bk, pe.value, pe.key) <= 0) {
-        result.add(bk);
-        i++;
-      } else {
-        result.add(pe.key);
+      while (j < dEnd && _deltaDeleted.contains(_deltaKeys[j])) {
         j++;
       }
-      if (limit != null && result.length >= limit) {
-        return List<String>.unmodifiable(result);
+      final hasB = i < end;
+      final hasD = j < dEnd;
+      final hasP = k < pEnd;
+      if (!hasB && !hasD && !hasP) {
+        break;
       }
-    }
-    while (i < end) {
-      final bk = _baseKeys[i++];
-      if (_deletedKeys.contains(bk)) {
-        continue;
+
+      var pick = 0; // 1 = base, 2 = delta, 3 = pending
+      late V bestVal;
+      late String bestKey;
+      if (hasB) {
+        pick = 1;
+        bestVal = _baseValues[i];
+        bestKey = _baseKeys[i];
       }
-      result.add(bk);
-      if (limit != null && result.length >= limit) {
-        return List<String>.unmodifiable(result);
+      if (hasD &&
+          (pick == 0 ||
+              _comparePair(_deltaValues[j], _deltaKeys[j], bestVal, bestKey) <
+                  0)) {
+        pick = 2;
+        bestVal = _deltaValues[j];
+        bestKey = _deltaKeys[j];
       }
-    }
-    while (j < pendLen) {
-      result.add(pendingMatches[j++].key);
+      if (hasP &&
+          (pick == 0 ||
+              _comparePair(pend[k].value, pend[k].key, bestVal, bestKey) < 0)) {
+        pick = 3;
+        bestVal = pend[k].value;
+        bestKey = pend[k].key;
+      }
+
+      if (pick == 1) {
+        i++;
+      } else if (pick == 2) {
+        j++;
+      } else {
+        k++;
+      }
+      result.add(bestKey);
       if (limit != null && result.length >= limit) {
         break;
       }
@@ -488,7 +815,7 @@ sealed class _SortedFieldIndex<V> {
   ({List<V> values, List<int> ordinals}) exportForOrdinals(
     Map<String, int> keyToOrdinal,
   ) {
-    _compactPending();
+    _compactAll();
     final values = <V>[];
     final ordinals = <int>[];
     for (var i = 0; i < _baseKeys.length; i++) {
@@ -510,7 +837,7 @@ final class _SortedIntIndex extends _SortedFieldIndex<int> {
 
   @override
   _SortedIntIndex clone() {
-    _compactPending();
+    _compactAll();
     return _SortedIntIndex(
       baseValues: List<int>.of(_baseValues),
       baseKeys: List<String>.of(_baseKeys),
@@ -526,7 +853,7 @@ final class _SortedStringIndex extends _SortedFieldIndex<String> {
 
   @override
   _SortedStringIndex clone() {
-    _compactPending();
+    _compactAll();
     return _SortedStringIndex(
       baseValues: List<String>.of(_baseValues),
       baseKeys: List<String>.of(_baseKeys),

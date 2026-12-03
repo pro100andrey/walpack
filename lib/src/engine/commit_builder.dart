@@ -6,6 +6,7 @@ import 'package:pro_binary/pro_binary.dart';
 import '../codec/chunk_codec.dart';
 import '../format/constants.dart';
 import '../format/limits.dart';
+import '../format/safe_uint64.dart';
 import '../format/secondary_index.dart';
 import '../format/toc.dart';
 import '../format/wal_frame.dart';
@@ -70,6 +71,7 @@ void _validateKeyAndSize({
       'Chunk key length must be in 1..${limits.maxKeyLength}',
     );
   }
+  checkWellFormedUtf16(key, 'key');
   if (byteLength > limits.maxChunkRawBytes) {
     throw ArgumentError.value(
       byteLength,
@@ -79,13 +81,14 @@ void _validateKeyAndSize({
     );
   }
   RangeError.checkValueInInterval(kind, 0, 255, 'kind');
-  RangeError.checkValueInInterval(flags, 0, 65535, 'flags');
+  RangeError.checkValueInInterval(flags, 0, maxChunkFlags, 'flags');
 }
 
 ChunkIndexData _validateAndBuildIndexData({
   required Map<String, int>? intIndexes,
   required Map<String, String>? stringIndexes,
   required WalPackLimits limits,
+  bool webSafeIntegers = false,
 }) {
   final hasInts = intIndexes != null && intIndexes.isNotEmpty;
   final hasStrs = stringIndexes != null && stringIndexes.isNotEmpty;
@@ -93,13 +96,18 @@ ChunkIndexData _validateAndBuildIndexData({
     return ChunkIndexData.empty;
   }
   if (hasInts) {
-    for (final name in intIndexes.keys) {
+    for (final entry in intIndexes.entries) {
+      final name = entry.key;
       if (name.isEmpty || name.length > limits.maxKeyLength) {
         throw ArgumentError.value(
           name,
           'intIndexes',
           'Index name length must be in 1..${limits.maxKeyLength}',
         );
+      }
+      checkWellFormedUtf16(name, 'intIndexes');
+      if (webSafeIntegers) {
+        checkJsSafeInt(entry.value, 'intIndexes[$name]');
       }
     }
   }
@@ -112,6 +120,7 @@ ChunkIndexData _validateAndBuildIndexData({
           'Index name length must be in 1..${limits.maxKeyLength}',
         );
       }
+      checkWellFormedUtf16(entry.key, 'stringIndexes');
       if (entry.value.length > limits.maxKeyLength) {
         throw ArgumentError.value(
           entry.value,
@@ -119,6 +128,7 @@ ChunkIndexData _validateAndBuildIndexData({
           'Indexed string value length must be <= ${limits.maxKeyLength}',
         );
       }
+      checkWellFormedUtf16(entry.value, 'stringIndexes[${entry.key}]');
     }
   }
   return ChunkIndexData(
@@ -129,7 +139,9 @@ ChunkIndexData _validateAndBuildIndexData({
   );
 }
 
-PendingChunkPut _encodeChunkPut({
+/// Validates, compresses (if beneficial), and checksums a chunk put.
+@internal
+PendingChunkPut encodeChunkPut({
   required String key,
   required Uint8List data,
   required int? codecId,
@@ -141,6 +153,8 @@ PendingChunkPut _encodeChunkPut({
   required WalPackLimits limits,
   Map<String, int>? intIndexes,
   Map<String, String>? stringIndexes,
+  bool webSafeIntegers = false,
+  bool computeContentHash = true,
 }) {
   _validateKeyAndSize(
     key: key,
@@ -153,6 +167,7 @@ PendingChunkPut _encodeChunkPut({
     intIndexes: intIndexes,
     stringIndexes: stringIndexes,
     limits: limits,
+    webSafeIntegers: webSafeIntegers,
   );
 
   final requestedCodec = codecId ?? defaultCodecId;
@@ -167,10 +182,23 @@ PendingChunkPut _encodeChunkPut({
     }
   }
 
+  // Copy small uncompressed payloads so reusing a scratch buffer inside a
+  // single commit can never corrupt queued entries.
+  if (actualCodec == codecIdNone &&
+      storedBytes.isNotEmpty &&
+      storedBytes.length <= copyPayloadThreshold) {
+    storedBytes = Uint8List.fromList(storedBytes);
+  }
+
   final payloadCrc = crc32c(storedBytes);
-  final contentHash = actualCodec == codecIdNone
-      ? ContentHash.compute(data, knownCrc32c: payloadCrc)
-      : ContentHash.compute(data);
+  final ContentHash contentHash;
+  if (!computeContentHash) {
+    contentHash = ContentHash.zero;
+  } else if (actualCodec == codecIdNone) {
+    contentHash = ContentHash.compute(storedBytes, knownCrc32c: payloadCrc);
+  } else {
+    contentHash = ContentHash.compute(data);
+  }
 
   return PendingChunkPut(
     key: key,
@@ -182,6 +210,54 @@ PendingChunkPut _encodeChunkPut({
     contentHash: contentHash,
     storedBytes: storedBytes,
     indexData: indexData,
+  );
+}
+
+/// Validates, compresses (if beneficial), and checksums a WAL op write.
+@internal
+PendingOpWrite encodeOpWrite({
+  required int opType,
+  required Uint8List payload,
+  required int flags,
+  required int codecId,
+  required int minCompressBytes,
+  required CodecRegistry codecs,
+  required WalPackLimits limits,
+}) {
+  RangeError.checkValueInInterval(opType, 0, 65535, 'opType');
+  RangeError.checkValueInInterval(flags, 0, 255, 'flags');
+  if (payload.length > limits.maxChunkRawBytes) {
+    throw ArgumentError.value(
+      payload.length,
+      'payload',
+      'Op payload (${payload.length}) exceeds maxChunkRawBytes '
+          '(${limits.maxChunkRawBytes})',
+    );
+  }
+
+  var actualCodec = codecIdNone;
+  var storedBytes = payload;
+  if (codecId != codecIdNone && payload.length >= minCompressBytes) {
+    final encoded = codecs.require(codecId).encode(payload);
+    if (encoded.length < payload.length) {
+      actualCodec = codecId;
+      storedBytes = encoded;
+    }
+  }
+
+  if (actualCodec == codecIdNone &&
+      storedBytes.isNotEmpty &&
+      storedBytes.length <= copyPayloadThreshold) {
+    storedBytes = Uint8List.fromList(storedBytes);
+  }
+
+  return PendingOpWrite(
+    opType: opType,
+    flags: flags,
+    codecId: actualCodec,
+    rawLength: payload.length,
+    payloadCrc32: crc32c(storedBytes),
+    storedBytes: storedBytes,
   );
 }
 
@@ -199,6 +275,8 @@ final class CommitBuilder {
     ChunkMeta? Function(String key)? existingMetaLookup,
     ChunkIndexData Function(String key)? existingIndexLookup,
     LiveKeyRangeLookup? liveKeysInRange,
+    bool webSafeIntegers = false,
+    bool computeContentHash = true,
   }) : _codecs = codecs,
        _defaultCodecId = defaultCodecId,
        _minCompressBytes = minCompressBytes,
@@ -207,7 +285,9 @@ final class CommitBuilder {
        _existingMetaLookup = existingMetaLookup,
        _existingIndexLookup = existingIndexLookup,
        _liveKeysInRange = liveKeysInRange,
-       _limits = limits;
+       _limits = limits,
+       _webSafeIntegers = webSafeIntegers,
+       _computeContentHash = computeContentHash;
 
   final CodecRegistry _codecs;
   final int _defaultCodecId;
@@ -218,6 +298,8 @@ final class CommitBuilder {
   final ChunkIndexData Function(String key)? _existingIndexLookup;
   final LiveKeyRangeLookup? _liveKeysInRange;
   final WalPackLimits _limits;
+  final bool _webSafeIntegers;
+  final bool _computeContentHash;
 
   final Map<String, PendingChunkPut> _puts = {};
   final Set<String> _deletes = {};
@@ -275,6 +357,11 @@ final class CommitBuilder {
   /// the committed chunk already has identical content (`rawLength` and the
   /// 64-bit `contentHash`), `kind`, `flags`, and secondary index values, and
   /// [key] was not touched earlier in this transaction. Useful for autosave.
+  /// Payloads larger than 4 KiB stored uncompressed are borrowed zero-copy:
+  /// do not mutate [data] until the enclosing `commit()` future completes
+  /// (mutating a borrowed buffer before frame assembly throws [StateError]).
+  /// Small payloads (`<= 4 KiB`) are copied automatically.
+  ///
   /// Returns `true` if the put was queued.
   bool putChunk(
     String key,
@@ -298,7 +385,7 @@ final class CommitBuilder {
         )) {
       return false;
     }
-    final entry = _encodeChunkPut(
+    final entry = encodeChunkPut(
       key: key,
       data: data,
       codecId: codecId,
@@ -310,6 +397,8 @@ final class CommitBuilder {
       limits: _limits,
       intIndexes: intIndexes,
       stringIndexes: stringIndexes,
+      webSafeIntegers: _webSafeIntegers,
+      computeContentHash: _computeContentHash || skipIfUnchanged,
     );
     _deletes.remove(key);
     _puts[key] = entry;
@@ -329,6 +418,7 @@ final class CommitBuilder {
     }
     final existing = _existingMetaLookup?.call(key);
     if (existing == null ||
+        existing.contentHash.isZero ||
         existing.rawLength != data.length ||
         existing.kind != kind ||
         existing.flags != flags) {
@@ -419,6 +509,7 @@ final class CommitBuilder {
         'Chunk key length must be in 1..${_limits.maxKeyLength}',
       );
     }
+    checkWellFormedUtf16(key, 'key');
     _puts.remove(key);
     if (_existingKeyLookup(key)) {
       _deletes.add(key);
@@ -512,6 +603,9 @@ final class CommitBuilder {
   }
 
   /// Appends an ordered WAL delta operation with arbitrary binary [payload].
+  ///
+  /// Payloads larger than 4 KiB stored uncompressed are borrowed zero-copy:
+  /// do not mutate [payload] until the enclosing `commit()` future completes.
   void appendOp({
     required int opType,
     required Uint8List payload,
@@ -519,34 +613,15 @@ final class CommitBuilder {
     int codecId = codecIdNone,
   }) {
     _ensureMutable();
-    RangeError.checkValueInInterval(opType, 0, 65535, 'opType');
-    RangeError.checkValueInInterval(flags, 0, 255, 'flags');
-    if (payload.length > _limits.maxChunkRawBytes) {
-      throw ArgumentError.value(
-        payload.length,
-        'payload',
-        'Op payload (${payload.length}) exceeds maxChunkRawBytes '
-            '(${_limits.maxChunkRawBytes})',
-      );
-    }
-
-    var actualCodec = codecIdNone;
-    var storedBytes = payload;
-    if (codecId != codecIdNone && payload.length >= _minCompressBytes) {
-      final encoded = _codecs.require(codecId).encode(payload);
-      if (encoded.length < payload.length) {
-        actualCodec = codecId;
-        storedBytes = encoded;
-      }
-    }
-
     _ops.add(
-      PendingOpWrite(
+      encodeOpWrite(
         opType: opType,
+        payload: payload,
         flags: flags,
-        codecId: actualCodec,
-        rawLength: payload.length,
-        storedBytes: storedBytes,
+        codecId: codecId,
+        minCompressBytes: _minCompressBytes,
+        codecs: _codecs,
+        limits: _limits,
       ),
     );
   }
@@ -586,17 +661,23 @@ final class CompactBuilder {
     required int minCompressBytes,
     required BinaryWriterPool writerPool,
     WalPackLimits limits = const WalPackLimits.standard(),
+    bool webSafeIntegers = false,
+    bool computeContentHash = true,
   }) : _codecs = codecs,
        _defaultCodecId = defaultCodecId,
        _minCompressBytes = minCompressBytes,
        _writerPool = writerPool,
-       _limits = limits;
+       _limits = limits,
+       _webSafeIntegers = webSafeIntegers,
+       _computeContentHash = computeContentHash;
 
   final CodecRegistry _codecs;
   final int _defaultCodecId;
   final int _minCompressBytes;
   final BinaryWriterPool _writerPool;
   final WalPackLimits _limits;
+  final bool _webSafeIntegers;
+  final bool _computeContentHash;
 
   final _overrides = <String, PendingChunkPut>{};
   final Set<String> _deletes = {};
@@ -622,6 +703,9 @@ final class CompactBuilder {
   Set<String> get deletes => _deletes;
 
   /// Writes or replaces chunk [key] directly inside the new Base Snapshot.
+  ///
+  /// Payloads larger than 4 KiB stored uncompressed are borrowed zero-copy:
+  /// do not mutate [data] until the enclosing `compact()` future completes.
   void putChunk(
     String key,
     Uint8List data, {
@@ -632,7 +716,7 @@ final class CompactBuilder {
     Map<String, String>? stringIndexes,
   }) {
     _ensureMutable();
-    final entry = _encodeChunkPut(
+    final entry = encodeChunkPut(
       key: key,
       data: data,
       codecId: codecId,
@@ -644,6 +728,8 @@ final class CompactBuilder {
       limits: _limits,
       intIndexes: intIndexes,
       stringIndexes: stringIndexes,
+      webSafeIntegers: _webSafeIntegers,
+      computeContentHash: _computeContentHash,
     );
     _deletes.remove(key);
     _overrides[key] = entry;
@@ -688,6 +774,7 @@ final class CompactBuilder {
         'Chunk key length must be in 1..${_limits.maxKeyLength}',
       );
     }
+    checkWellFormedUtf16(key, 'key');
     _overrides.remove(key);
     _deletes.add(key);
   }

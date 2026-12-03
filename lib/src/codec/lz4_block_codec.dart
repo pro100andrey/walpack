@@ -260,6 +260,12 @@ final class Lz4BlockCodec implements ChunkCodec {
     if (srcLen == 0) {
       throw const WalPackCodecException('Empty LZ4 payload for non-empty raw');
     }
+    if (expectedRawLength > srcLen * 255) {
+      throw WalPackCodecException(
+        'LZ4 expectedRawLength ($expectedRawLength) exceeds maximum valid '
+        'expansion for $srcLen compressed bytes',
+      );
+    }
 
     final out = Uint8List(expectedRawLength);
     final hasFastViews = !_isJs && srcLen >= 32 && expectedRawLength >= 48;

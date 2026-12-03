@@ -4,6 +4,7 @@ import 'package:meta/meta.dart';
 import 'package:pro_binary/pro_binary.dart';
 
 import '../backend/storage_backend.dart';
+import '../codec/chunk_codec.dart';
 import '../format/constants.dart';
 import '../format/secondary_index.dart';
 import '../format/superblock.dart';
@@ -64,6 +65,8 @@ Future<CompactionOutput> compactContainer({
   required BinaryWriterPool writerPool,
   void Function(CompactBuilder builder)? rewrite,
   int? retainOpsAfterSeq,
+  void Function()? onBeforeSwap,
+  void Function()? onAfterSwap,
 }) async {
   final codecs = options.codecs;
   if (codecs == null) {
@@ -78,6 +81,8 @@ Future<CompactionOutput> compactContainer({
       minCompressBytes: options.minCompressBytes,
       writerPool: writerPool,
       limits: options.limits,
+      webSafeIntegers: options.webSafeIntegers,
+      computeContentHash: options.computeContentHash,
     );
     try {
       runSyncBuilderCallback(rewrite, compactBuilder, 'rewrite');
@@ -93,6 +98,26 @@ Future<CompactionOutput> compactContainer({
   final keySet = <String>{...liveChunks.keys, ...overrides.keys}
     ..removeAll(deletes);
   final sortedKeys = keySet.toList()..sort();
+
+  if (sortedKeys.length > options.limits.maxEntryCount) {
+    throw StateError(
+      'Compacted entry count (${sortedKeys.length}) exceeds maxEntryCount '
+      '(${options.limits.maxEntryCount})',
+    );
+  }
+
+  for (final override in overrides.values) {
+    if (override.codecId == codecIdNone &&
+        override.storedBytes.length > copyPayloadThreshold) {
+      final currentCrc = crc32c(override.storedBytes);
+      if (currentCrc != override.payloadCrc32) {
+        throw StateError(
+          'Payload buffer for chunk "${override.key}" was mutated before '
+          'compaction completed',
+        );
+      }
+    }
+  }
 
   // Determine which trailing op frames (if any) should remain in the WAL tail.
   final retainedFramesSource = <WalFrame>[];
@@ -124,6 +149,7 @@ Future<CompactionOutput> compactContainer({
           flags: op.flags,
           codecId: op.codecId,
           rawLength: op.rawLength,
+          payloadCrc32: op.payloadCrc32,
           storedBytes: stored,
         ),
       );
@@ -137,11 +163,11 @@ Future<CompactionOutput> compactContainer({
   final newWalFrames = <WalFrame>[];
   var newWalEndOffset = superblockSize;
 
-  await backend.atomicReplace((temp) async {
+  Future<void> buildCompacted(StorageBackend temp) async {
     newChunks.clear();
     newWalFrames.clear();
 
-    // Reserve 64 header bytes so offsets stay contiguous on all OSes.
+    // Reserve superblock bytes so offsets stay contiguous on all OSes.
     await temp.writeSegmentsAt(0, [_zeroSuperblock]);
     var cursor = superblockSize;
     final snapshotMetas = <ChunkMeta>[];
@@ -258,6 +284,19 @@ Future<CompactionOutput> compactContainer({
       writerPool.releaseInstance(tocWriter);
     }
 
+    if (snapshotMetas.length > options.limits.maxEntryCount) {
+      throw StateError(
+        'Compacted entry count (${snapshotMetas.length}) exceeds '
+        'maxEntryCount (${options.limits.maxEntryCount})',
+      );
+    }
+    if (tocBytes.length > options.limits.maxTocBytes) {
+      throw StateError(
+        'Compacted Base TOC (${tocBytes.length} bytes) exceeds maxTocBytes '
+        '(${options.limits.maxTocBytes})',
+      );
+    }
+
     if (tocBytes.isNotEmpty) {
       await temp.writeSegmentsAt(tocOffset, [tocBytes]);
     }
@@ -298,6 +337,13 @@ Future<CompactionOutput> compactContainer({
       }
     }
 
+    if (indexBytes.length > options.limits.maxBaseIndexBytes) {
+      throw StateError(
+        'Compacted Base Index (${indexBytes.length} bytes) exceeds '
+        'maxBaseIndexBytes (${options.limits.maxBaseIndexBytes})',
+      );
+    }
+
     final indexOffset = tocOffset + tocBytes.length;
     if (indexBytes.isNotEmpty) {
       await temp.writeSegmentsAt(indexOffset, [indexBytes]);
@@ -324,8 +370,9 @@ Future<CompactionOutput> compactContainer({
 
     newSuperblock = Superblock(
       formatVersion: walPackFormatVersion,
-      flags: indexBytes.isEmpty ? 0 : superblockFlagHasBaseIndex,
+      compatFlags: indexBytes.isEmpty ? 0 : superblockFlagHasBaseIndex,
       appId: currentSuperblock.appId,
+      indexLength: indexBytes.length,
       indexCrc32: indexCrc,
       generation: currentSuperblock.generation + 1,
       tocOffset: tocOffset,
@@ -344,7 +391,21 @@ Future<CompactionOutput> compactContainer({
       writerPool.releaseInstance(sbWriter);
     }
     await temp.writeSegmentsAt(0, [sbBytes]);
-  });
+  }
+
+  if (backend case final AtomicSwapLifecycleBackend hookBackend) {
+    await hookBackend.atomicReplaceWithHooks(
+      buildCompacted,
+      onBeforeSwap: onBeforeSwap,
+      onAfterSwap: onAfterSwap,
+    );
+  } else {
+    await backend.atomicReplace((temp) async {
+      await buildCompacted(temp);
+      onBeforeSwap?.call();
+    });
+    onAfterSwap?.call();
+  }
 
   return CompactionOutput(
     superblock: newSuperblock,

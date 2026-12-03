@@ -50,5 +50,40 @@ jobs:
         with:
           node-version: '22'
       - run: dart pub get
-      - run: dart compile js tool/js_runtime_test.dart -o /tmp/wpk_js_test.js
-      - run: node /tmp/wpk_js_test.js
+      - run: dart compile js -O2 tool/js_runtime_test.dart -o /tmp/wpk_js_test.js
+      - run: node tool/run_js.cjs /tmp/wpk_js_test.js
+      - run: >-
+          dart test -p node
+          test/compaction_test.dart
+          test/walpack_crud_test.dart
+          test/oracle_soak_test.dart
+          test/format_test.dart
+          test/lz4_codec_test.dart
+          test/integrity_test.dart
+          test/crash_recovery_fuzz_test.dart
+          test/decoder_mutation_fuzz_test.dart
+
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - run: dart pub get
+      - run: dart compile wasm tool/js_runtime_test.dart -o /tmp/wpk_wasm_test.wasm
+      - run: node tool/run_wasm.mjs /tmp/wpk_wasm_test.mjs
+
+  downgrade:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+      - run: dart pub downgrade
+      - run: dart analyze --fatal-infos --fatal-warnings
+      - run: dart test

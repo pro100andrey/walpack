@@ -6,8 +6,61 @@ import '../errors.dart';
 
 const bool _isJs = identical(0, 0.0);
 const _twoPow32 = 4294967296;
-const _jsMaxSafeInt = 9007199254740991;
-const _jsMinSafeInt = -9007199254740991;
+
+/// Largest integer exactly representable as an IEEE-754 double (`2^53 - 1`).
+const maxJsSafeInteger = 9007199254740991;
+
+/// Smallest integer exactly representable as an IEEE-754 double
+/// (`-(2^53 - 1)`).
+const minJsSafeInteger = -9007199254740991;
+
+/// Returns `true` if [value] contains an unpaired UTF-16 surrogate code unit.
+///
+/// Unpaired surrogates would be silently replaced with `U+FFFD` during UTF-8
+/// encoding, causing distinct in-memory keys to collide or lose sort order on
+/// disk.
+bool hasUnpairedSurrogate(String value) {
+  final len = value.length;
+  for (var i = 0; i < len; i++) {
+    final cu = value.codeUnitAt(i);
+    if ((cu & 0xF800) == 0xD800) {
+      if (cu >= 0xDC00 || i + 1 >= len) {
+        return true;
+      }
+      final next = value.codeUnitAt(i + 1);
+      if ((next & 0xFC00) != 0xDC00) {
+        return true;
+      }
+      i++;
+    }
+  }
+  return false;
+}
+
+/// Throws [ArgumentError] if [value] contains an unpaired UTF-16 surrogate.
+void checkWellFormedUtf16(String value, String name) {
+  if (hasUnpairedSurrogate(value)) {
+    throw ArgumentError.value(
+      value,
+      name,
+      'Must be well-formed UTF-16 (unpaired surrogates are not allowed)',
+    );
+  }
+}
+
+/// Throws [RangeError] if [value] lies outside the JS 53-bit safe integer
+/// range `[minJsSafeInteger, maxJsSafeInteger]`.
+void checkJsSafeInt(int value, String name) {
+  if (value < minJsSafeInteger || value > maxJsSafeInteger) {
+    throw RangeError.range(
+      value,
+      minJsSafeInteger,
+      maxJsSafeInteger,
+      name,
+      'Integer exceeds JS 53-bit safe integer range',
+    );
+  }
+}
 
 /// Writes a signed 64-bit integer in little-endian byte order.
 ///
@@ -17,11 +70,11 @@ const _jsMinSafeInt = -9007199254740991;
 @pragma('dart2js:tryInline')
 void writeSafeInt64(BinaryWriter writer, int value) {
   if (_isJs) {
-    if (value < _jsMinSafeInt || value > _jsMaxSafeInt) {
+    if (value < minJsSafeInteger || value > maxJsSafeInteger) {
       throw RangeError.range(
         value,
-        _jsMinSafeInt,
-        _jsMaxSafeInt,
+        minJsSafeInteger,
+        maxJsSafeInteger,
         'value',
         'Signed integer exceeds JS safe 53-bit integer precision',
       );
@@ -46,8 +99,8 @@ int readSafeInt64(BinaryReader reader) {
     final lo = reader.readUint32(.little);
     final hi = reader.readInt32(.little);
     if (hi < -2097152 || hi > 2097151 || (hi == -2097152 && lo == 0)) {
-      throw const WalPackCorruptException(
-        'Signed 64-bit integer exceeds JS 53-bit safe range',
+      throw const WalPackUnsupportedException(
+        'Signed 64-bit integer exceeds JavaScript 53-bit safe integer range',
       );
     }
     return lo + hi * _twoPow32;
@@ -66,11 +119,11 @@ void writeSafeUint64(BinaryWriter writer, int value) {
     throw RangeError.value(value, 'value', 'Must be non-negative');
   }
   if (_isJs) {
-    if (value > _jsMaxSafeInt) {
+    if (value > maxJsSafeInteger) {
       throw RangeError.range(
         value,
         0,
-        _jsMaxSafeInt,
+        maxJsSafeInteger,
         'value',
         'Unsigned integer exceeds JS safe 53-bit integer precision',
       );
@@ -96,8 +149,8 @@ int readSafeUint64(BinaryReader reader) {
     final lo = reader.readUint32(.little);
     final hi = reader.readUint32(.little);
     if (hi > 2097151) {
-      throw const WalPackCorruptException(
-        'Unsigned 64-bit integer exceeds JS 53-bit safe range',
+      throw const WalPackUnsupportedException(
+        'Unsigned 64-bit integer exceeds JavaScript 53-bit safe integer range',
       );
     }
     return lo + hi * _twoPow32;

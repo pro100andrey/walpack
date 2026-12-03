@@ -57,6 +57,10 @@ final class CompactionPolicy {
   }
 }
 
+/// Sentinel distinguishing omitted arguments from explicit `null` in
+/// [WalPackOptions.copyWith].
+const _unset = Object();
+
 /// Configuration options for opening and operating a `WalPack` container.
 final class WalPackOptions {
   /// Creates [WalPackOptions].
@@ -77,6 +81,8 @@ final class WalPackOptions {
     this.readCacheBytes = 0,
     this.writerPool,
     this.lockTimeout,
+    this.webSafeIntegers = false,
+    this.computeContentHash = true,
   });
 
   /// 4-character ASCII application identifier written when creating a new
@@ -140,6 +146,70 @@ final class WalPackOptions {
   /// held by another process before throwing `WalPackLockException`
   /// (`null` waits indefinitely). Ignored when [lockStrategy] is provided.
   final Duration? lockTimeout;
+
+  /// When `true`, rejects signed integer secondary index values outside the
+  /// JavaScript 53-bit safe integer range (`-(2^53 - 1) .. 2^53 - 1`) on all
+  /// platforms (including VM and WASM) so files remain strictly readable under
+  /// `dart2js`.
+  final bool webSafeIntegers;
+
+  /// Whether to compute the 64-bit `ContentHash` on every `putChunk` (default
+  /// `true`).
+  ///
+  /// Disable (`false`) to avoid hashing raw bytes when `ChunkMeta.contentHash`
+  /// and `skipIfUnchanged` are not needed; chunks written while disabled store
+  /// `ContentHash.zero` (any later `skipIfUnchanged: true` call safely treats
+  /// `ContentHash.zero` as changed and computes a hash for the new version).
+  final bool computeContentHash;
+
+  /// Returns a copy of these options with the given fields replaced.
+  WalPackOptions copyWith({
+    Object? appId = _unset,
+    Object? expectedAppId = _unset,
+    bool? createIfMissing,
+    bool? readOnly,
+    bool? autoRecoverTornTail,
+    bool? verifyChecksumOnRead,
+    bool? flushOnCommit,
+    int? defaultCodecId,
+    int? minCompressBytes,
+    Object? codecs = _unset,
+    Object? lockStrategy = _unset,
+    CompactionPolicy? compactionPolicy,
+    WalPackLimits? limits,
+    int? readCacheBytes,
+    Object? writerPool = _unset,
+    Object? lockTimeout = _unset,
+    bool? webSafeIntegers,
+    bool? computeContentHash,
+  }) => WalPackOptions(
+    appId: identical(appId, _unset) ? this.appId : appId as String?,
+    expectedAppId: identical(expectedAppId, _unset)
+        ? this.expectedAppId
+        : expectedAppId as String?,
+    createIfMissing: createIfMissing ?? this.createIfMissing,
+    readOnly: readOnly ?? this.readOnly,
+    autoRecoverTornTail: autoRecoverTornTail ?? this.autoRecoverTornTail,
+    verifyChecksumOnRead: verifyChecksumOnRead ?? this.verifyChecksumOnRead,
+    flushOnCommit: flushOnCommit ?? this.flushOnCommit,
+    defaultCodecId: defaultCodecId ?? this.defaultCodecId,
+    minCompressBytes: minCompressBytes ?? this.minCompressBytes,
+    codecs: identical(codecs, _unset) ? this.codecs : codecs as CodecRegistry?,
+    lockStrategy: identical(lockStrategy, _unset)
+        ? this.lockStrategy
+        : lockStrategy as LockStrategy?,
+    compactionPolicy: compactionPolicy ?? this.compactionPolicy,
+    limits: limits ?? this.limits,
+    readCacheBytes: readCacheBytes ?? this.readCacheBytes,
+    writerPool: identical(writerPool, _unset)
+        ? this.writerPool
+        : writerPool as BinaryWriterPool?,
+    lockTimeout: identical(lockTimeout, _unset)
+        ? this.lockTimeout
+        : lockTimeout as Duration?,
+    webSafeIntegers: webSafeIntegers ?? this.webSafeIntegers,
+    computeContentHash: computeContentHash ?? this.computeContentHash,
+  );
 }
 
 /// Live storage and sequence statistics for an open `WalPack` container.
