@@ -549,32 +549,26 @@ void main() {
     test(
       'isLockContentionError distinguishes contention from permanent OS errors',
       () {
-        final eAgain = Platform.isMacOS || Platform.isIOS ? 35 : 11;
-        expect(
-          isLockContentionError(
-            FileSystemException('lock', '', OSError('EAGAIN', eAgain)),
-          ),
-          isTrue,
+        bool contention(int code) => isLockContentionError(
+          FileSystemException('lock', '', OSError('', code)),
         );
-        expect(
-          isLockContentionError(
-            const FileSystemException('lock', '', OSError('EACCES', 13)),
-          ),
-          isTrue,
-        );
-        // EBADF (9) and ENOLCK (37 on Linux / 77 on macOS) are NOT contention.
-        expect(
-          isLockContentionError(
-            const FileSystemException('lock', '', OSError('EBADF', 9)),
-          ),
-          isFalse,
-        );
-        expect(
-          isLockContentionError(
-            const FileSystemException('lock', '', OSError('ENOLCK', 37)),
-          ),
-          isFalse,
-        );
+
+        if (Platform.isWindows) {
+          // ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33).
+          expect(contention(32), isTrue);
+          expect(contention(33), isTrue);
+          // ERROR_ACCESS_DENIED (5) / ERROR_INVALID_HANDLE (6).
+          expect(contention(5), isFalse);
+          expect(contention(6), isFalse);
+        } else {
+          final isDarwin = Platform.isMacOS || Platform.isIOS;
+          // EAGAIN (11 on Linux, 35 on Darwin) / EACCES (13).
+          expect(contention(isDarwin ? 35 : 11), isTrue);
+          expect(contention(13), isTrue);
+          // EBADF (9) / ENOLCK (37 on Linux, 77 on Darwin).
+          expect(contention(9), isFalse);
+          expect(contention(isDarwin ? 77 : 37), isFalse);
+        }
         expect(
           isLockContentionError(const FileSystemException('no os error')),
           isFalse,

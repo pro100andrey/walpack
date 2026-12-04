@@ -85,5 +85,9 @@ jobs:
         with:
           sdk: stable
       - run: dart pub downgrade
+      # test_core still allows frontend_server_client 3.2.0, which looks for
+      # an SDK snapshot that current SDKs no longer ship. Only this test-runner
+      # dependency is lifted; package dependencies stay at their lower bounds.
+      - run: dart pub upgrade frontend_server_client
       - run: dart analyze --fatal-infos --fatal-warnings
       - run: dart test
