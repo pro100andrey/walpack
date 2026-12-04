@@ -9,7 +9,7 @@ final class WalPackLimits {
   const WalPackLimits({
     this.maxTocBytes = 64 * 1024 * 1024,
     this.maxEntryCount = 1000000,
-    this.maxFramePayloadBytes = 256 * 1024 * 1024,
+    this.maxFramePayloadBytes = 257 * 1024 * 1024,
     this.maxChunkRawBytes = 256 * 1024 * 1024,
     this.maxKeyLength = 4096,
     this.maxIndexHeaderBytes = 16 * 1024 * 1024,
@@ -20,7 +20,7 @@ final class WalPackLimits {
   const WalPackLimits.standard()
     : maxTocBytes = 64 * 1024 * 1024,
       maxEntryCount = 1000000,
-      maxFramePayloadBytes = 256 * 1024 * 1024,
+      maxFramePayloadBytes = 257 * 1024 * 1024,
       maxChunkRawBytes = 256 * 1024 * 1024,
       maxKeyLength = 4096,
       maxIndexHeaderBytes = 16 * 1024 * 1024,
@@ -32,7 +32,13 @@ final class WalPackLimits {
   /// Maximum allowed chunk count inside a Base TOC (default: 1,000,000).
   final int maxEntryCount;
 
-  /// Maximum allowed payload size of a single WAL `CommitFrame` (256 MiB).
+  /// Maximum allowed payload size of a single WAL `CommitFrame`
+  /// (default: 257 MiB).
+  ///
+  /// The default leaves 1 MiB of headroom above [maxChunkRawBytes] for frame
+  /// metadata, so a chunk or op of exactly [maxChunkRawBytes] stored
+  /// uncompressed still fits in a frame. A put or op that cannot fit even
+  /// alone in a frame is rejected with [ArgumentError] when it is queued.
   final int maxFramePayloadBytes;
 
   /// Maximum allowed uncompressed byte length for a single chunk or op

@@ -29,10 +29,14 @@ final class SharedMemoryStorage {
 
   final MemoryStorageBackend _memory;
   final _mutex = AsyncMutex();
-  var _generation = 0;
+  var _committedGeneration = 0;
+  var _pendingGeneration = 0;
 
   /// Current container bytes.
   Uint8List toBytes() => _memory.toBytes();
+
+  /// Quarantined tail frames saved before healing, keyed by `seq`.
+  Map<int, Uint8List> get quarantinedTails => _memory.quarantinedTails;
 
   /// Opens a new backend view; each `WalPack` handle needs its own.
   StorageBackend openBackend() => _SharedMemoryBackend(_memory);
@@ -50,7 +54,11 @@ final class SharedMemoryStorage {
 /// handle it observes a peer's compaction immediately; reporting
 /// [reopensOnEachAccess] makes `WalPack` re-validate before reads.
 final class _SharedMemoryBackend
-    implements FastCopyStorageBackend, TransientHandleStorageBackend {
+    implements
+        FastCopyStorageBackend,
+        TransientHandleStorageBackend,
+        AtomicSwapLifecycleBackend,
+        QuarantineStorageBackend {
   _SharedMemoryBackend(this._inner);
 
   final MemoryStorageBackend _inner;
@@ -104,6 +112,20 @@ final class _SharedMemoryBackend
   }
 
   @override
+  Future<void> atomicReplaceWithHooks(
+    Future<void> Function(StorageBackend temp) buildTemp, {
+    void Function()? onBeforeSwap,
+    void Function()? onAfterSwap,
+  }) {
+    _ensureOpen();
+    return _inner.atomicReplaceWithHooks(
+      buildTemp,
+      onBeforeSwap: onBeforeSwap,
+      onAfterSwap: onAfterSwap,
+    );
+  }
+
+  @override
   Future<void> copyRangeTo({
     required int sourceOffset,
     required int length,
@@ -120,13 +142,23 @@ final class _SharedMemoryBackend
   }
 
   @override
+  Future<String?> quarantineTornTail({
+    required int offset,
+    required int length,
+    required int seq,
+  }) {
+    _ensureOpen();
+    return _inner.quarantineTornTail(offset: offset, length: length, seq: seq);
+  }
+
+  @override
   Future<void> reopen() async => _ensureOpen();
 
   @override
   Future<void> close() async => _closed = true;
 }
 
-final class _SharedMemoryLock implements GenerationAwareLockStrategy {
+final class _SharedMemoryLock implements TwoPhaseGenerationLockStrategy {
   _SharedMemoryLock(this._storage);
 
   final SharedMemoryStorage _storage;
@@ -167,17 +199,40 @@ final class _SharedMemoryLock implements GenerationAwareLockStrategy {
         'readGenerationSync must be called while holding lock',
       );
     }
-    return _storage._generation;
+    return _storage._committedGeneration;
   }
 
   @override
-  void writeGenerationSync(int generation) {
-    if (!_exclusive) {
+  ({int committed, int pending}) readGenerationStateSync() {
+    if (!_held) {
       throw const WalPackLockException(
-        'writeGenerationSync must be called while holding an exclusive lock',
+        'readGenerationStateSync must be called while holding lock',
       );
     }
-    _storage._generation = generation;
+    return (
+      committed: _storage._committedGeneration,
+      pending: _storage._pendingGeneration,
+    );
+  }
+
+  @override
+  void writeGenerationSync(int generation) =>
+      writeGenerationStateSync(committed: generation, pending: generation);
+
+  @override
+  void writeGenerationStateSync({
+    required int committed,
+    required int pending,
+  }) {
+    if (!_exclusive) {
+      throw const WalPackLockException(
+        'writeGenerationStateSync must be called while holding an exclusive '
+        'lock',
+      );
+    }
+    _storage
+      .._committedGeneration = committed
+      .._pendingGeneration = pending;
   }
 
   @override

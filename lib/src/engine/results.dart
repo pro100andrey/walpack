@@ -1,5 +1,6 @@
 import 'package:meta/meta.dart';
 
+import '../errors.dart';
 import '../format/wal_frame.dart';
 
 /// Outcome returned by `WalPack.commit()`.
@@ -7,6 +8,36 @@ import '../format/wal_frame.dart';
 sealed class CommitResult {
   /// Creates a [CommitResult].
   const CommitResult();
+
+  /// Latest known transaction sequence number associated with this result
+  /// (`actualSeq` for [CommitConflict]).
+  int get seq;
+
+  /// Returns this result as [CommitCommitted], throwing
+  /// [WalPackConflictException] on [CommitConflict] or [StateError] on
+  /// [CommitNoOp].
+  CommitCommitted requireCommitted() => switch (this) {
+    final CommitCommitted committed => committed,
+    final CommitConflict conflict => throw WalPackConflictException(
+      attempts: 1,
+      expectedSeq: conflict.expectedSeq,
+      actualSeq: conflict.actualSeq,
+    ),
+    final CommitNoOp noOp => throw StateError(
+      'Expected a committed transaction, got $noOp',
+    ),
+  };
+
+  /// Throws [WalPackConflictException] if this result is [CommitConflict],
+  /// otherwise returns `this` ([CommitCommitted] or [CommitNoOp]).
+  CommitResult throwIfConflict() => switch (this) {
+    final CommitConflict conflict => throw WalPackConflictException(
+      attempts: 1,
+      expectedSeq: conflict.expectedSeq,
+      actualSeq: conflict.actualSeq,
+    ),
+    _ => this,
+  };
 }
 
 /// Returned when the transaction was atomically persisted into the WAL tail.
@@ -20,6 +51,7 @@ final class CommitCommitted extends CommitResult {
   });
 
   /// Newly assigned monotonic transaction sequence number.
+  @override
   final int seq;
 
   /// Number of bytes appended to the WAL tail for this transaction.
@@ -47,6 +79,7 @@ final class CommitNoOp extends CommitResult {
   const CommitNoOp({required this.seq});
 
   /// Current sequence number (unchanged).
+  @override
   final int seq;
 
   @override
@@ -77,6 +110,9 @@ final class CommitConflict extends CommitResult {
 
   /// `true` if an external process ran `compact()` while this handle lagged.
   final bool wasCompacted;
+
+  @override
+  int get seq => actualSeq;
 
   @override
   String toString() =>

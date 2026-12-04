@@ -10,7 +10,7 @@ Add `walpack` to your `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  walpack: ^0.2.0
+  walpack: ^0.3.0
 ```
 
 Import the core cross-platform library everywhere (VM, Flutter, CLI, Web, WASM):
@@ -53,8 +53,10 @@ final pack = await WalPack.openFile(
 
 ### Buffer ownership
 
-- Bytes passed to `putChunk` / `appendOp` are written **zero-copy**: do not mutate them until the returned future completes (`putChunkWith` / `appendOpWith` encode into their own buffer).
+- Bytes passed to `putChunk` / `appendOp` that are uncompressed and larger than **4 KiB** are borrowed **zero-copy**: do not mutate them until the returned future completes (mutating a borrowed buffer before frame assembly throws `StateError` before anything is written). Small payloads (`<= 4 KiB`) are copied automatically, and `putChunkWith` / `appendOpWith` encode into their own buffer.
 - Bytes returned by `readChunk`, `readChunks`, `readPrefix`, `readChunkRaw`, and `readOps` are **read-only views**; copy them (`Uint8List.fromList`) before mutating.
+- When batching writes with `flushOnCommit: false`, call `await pack.flush()` whenever you need an explicit durability barrier (or pass `flush: true` on the final commit).
+- If containers written on VM/WASM must also open in JavaScript (`dart2js`), set `webSafeIntegers: true` in `WalPackOptions` so `intIndexes` outside `±(2^53 - 1)` are rejected at write time. Set `computeContentHash: false` to skip XXH32 content hashing on write-heavy workloads that do not use `skipIfUnchanged`.
 
 ---
 
@@ -177,9 +179,15 @@ switch (result) {
   case CommitNoOp():
     break;
 }
+
+// Convenience helpers on CommitResult:
+final committed = (await pack.putChunk('k', bytes)).requireCommitted();
+print(committed.seq);
+final okOrNoOp = (await pack.commit((_) {}, expectedSeq: committed.seq))
+    .throwIfConflict();
 ```
 
-See [`doc/architecture.md`](architecture.md#3-multi-process-coordination-asyncmutex--generationawarelockstrategy) for the default `AdjacentLockStrategy` vs opt-in `TempDirLockStrategy` and POSIX `fcntl` / Windows handle guidelines.
+See [`doc/architecture.md`](architecture.md#3-multi-process-coordination-asyncrwlock--twophasegenerationlockstrategy) for the default `AdjacentLockStrategy` vs opt-in `TempDirLockStrategy` and POSIX `fcntl` / Windows handle guidelines.
 
 ---
 
@@ -211,12 +219,11 @@ final stats = await autoPack.compact(
 
 ## 7. Verification, Crash Recovery & Testing
 
-- **Torn Tail Recovery:** By default (`autoRecoverTornTail: true`), partial or interrupted frames at EOF are automatically truncated back to the last CRC32-C verified frame on writable `openFile()`/`open()`.
+- **Torn Tail Recovery & Quarantine:** By default (`autoRecoverTornTail: true`), partial or interrupted frames at EOF are automatically truncated back to the last CRC32-C verified frame on writable `openFile()`/`open()`. If that frame was completely written but fails its CRC (power loss or bit rot), its bytes are first saved to `<path>.torn.<seq>` (`stats.quarantinedTailPath`, `stats.quarantinedTornBytes`).
 - **Mid-WAL Corruption:** Damage that is followed by intact frames is never truncated: writable opens throw `WalPackCorruptException`; open with `readOnly: true` to read the intact prefix (`pack.walCorruption` describes the damage).
 - **Transaction rules:** `commit()` callbacks must be synchronous (async callbacks throw `ArgumentError`), oversized transactions are rejected before writing, and payload buffers must not be mutated until the returned future completes. A failing automatic compaction never fails the durable commit; check `CommitCommitted.autoCompactionError`.
 - **Full Audit:** Call `await pack.verifyIntegrity()` to scan the Superblock, Base TOC, Base Index, every live chunk CRC32-C, and every WAL frame payload checksum.
-- **Typed Errors:** All format, I/O lock, version, app ID, state, and codec errors inherit from `sealed class WalPackException`.
-- **Typed Errors:** Runtime failures are `WalPackException` subtypes (corruption names the file via `WalPackCorruptException.path`); programming errors (bad arguments, oversized transactions, async callbacks) are `ArgumentError` / `RangeError` / `StateError`, following Dart conventions.
+- **Typed Errors:** All runtime format, unsupported-feature (`WalPackUnsupportedException` / `WalPackUnsupportedVersionException`), I/O lock, app ID, state, and codec errors inherit from `sealed class WalPackException` (corruption names the file via `WalPackCorruptException.path`). Programming errors (bad arguments, unpaired UTF-16 surrogates, oversized transactions, async callbacks) throw `ArgumentError` / `RangeError` / `StateError`.
 - **Deterministic Fault Testing:** Wrap any `StorageBackend` in `FaultInjectionBackend` to inject torn writes, flush/truncate/read failures, or compaction crashes before or after the swap in unit tests (`example/custom_backend_example.dart`). Use `MemoryStorageBackend(trackDurability: true)` plus `simulateCrash()` to drop everything not made durable by `flush()`.
 - **Multi-handle tests without files:** `package:walpack/testing.dart` provides `SharedMemoryStorage`, so two `WalPack` handles can exercise `sync()`, `watch()`, conflicts, and peer compaction in plain unit tests (any platform).
 

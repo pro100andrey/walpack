@@ -158,16 +158,20 @@ void main() {
       },
     );
 
-    test('supports ZLib codec on native and custom codecs cleanly', () async {
-      final pack = await WalPack.inMemory();
-      final payload = _utf8('{"nodes":[' * 120);
-      await pack.putChunk('doc/zlib', payload, codecId: codecIdZlib);
-      final meta = pack.chunkMeta('doc/zlib')!;
-      expect(meta.codecId, codecIdZlib);
-      expect(meta.storedLength, lessThan(payload.length));
-      expect(await pack.readChunk('doc/zlib'), equals(payload));
-      await pack.close();
-    });
+    test(
+      'supports ZLib codec on native and custom codecs cleanly',
+      () async {
+        final pack = await WalPack.inMemory();
+        final payload = _utf8('{"nodes":[' * 120);
+        await pack.putChunk('doc/zlib', payload, codecId: codecIdZlib);
+        final meta = pack.chunkMeta('doc/zlib')!;
+        expect(meta.codecId, codecIdZlib);
+        expect(meta.storedLength, lessThan(payload.length));
+        expect(await pack.readChunk('doc/zlib'), equals(payload));
+        await pack.close();
+      },
+      testOn: 'vm',
+    );
 
     test(
       'handles deletes, overwrites, OCC conflicts, and appId checks',

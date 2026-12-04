@@ -157,14 +157,25 @@ List<ChunkMeta> decodeToc(
           throw WalPackCorruptException('Duplicate key "$key" in Base TOC');
         }
         if (cmp > 0) {
-          // Out-of-order TOC fallback: switch to Set verification once.
-          seenKeys = <String>{for (final e in entries) e.key, key};
+          // Out-of-order TOC fallback: switch to Set verification once. The
+          // keys read so far are strictly ascending (hence unique), but
+          // [key] itself may repeat any of them, not just [prevKey].
+          seenKeys = <String>{for (final e in entries) e.key};
+          if (!seenKeys.add(key)) {
+            throw WalPackCorruptException('Duplicate key "$key" in Base TOC');
+          }
         }
       }
       prevKey = key;
       final kind = r.readUint8();
       final codecId = r.readUint8();
       final flags = r.readUint16(.little);
+      if ((flags & chunkSystemFlagsMask) != 0) {
+        throw WalPackUnsupportedException(
+          'TOC chunk "$key" uses unsupported system flags '
+          '0x${flags.toRadixString(16)}',
+        );
+      }
       final offset = readSafeUint64(r);
       final storedLength = r.readUint32(.little);
       final rawLength = r.readUint32(.little);
@@ -210,7 +221,7 @@ List<ChunkMeta> decodeToc(
         'Unexpected trailing ${r.availableBytes} bytes in Base TOC',
       );
     }
-  } on WalPackCorruptException {
+  } on WalPackException {
     rethrow;
   } on FormatException catch (error) {
     throw WalPackCorruptException('Malformed UTF-8 in Base TOC', error);

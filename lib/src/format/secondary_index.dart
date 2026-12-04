@@ -276,7 +276,7 @@ DecodedBaseIndex decodeBaseIndex(
         'Unexpected trailing ${r.availableBytes} bytes in Base Index',
       );
     }
-  } on WalPackCorruptException {
+  } on WalPackException {
     rethrow;
   } on FormatException catch (error) {
     throw WalPackCorruptException('Malformed UTF-8 in Base Index', error);

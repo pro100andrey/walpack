@@ -19,6 +19,7 @@ doc/api/
 *.js.map
 *.wasm
 *.mjs
+!tool/run_wasm.mjs
 
 # Coverage
 coverage/

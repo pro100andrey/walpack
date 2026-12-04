@@ -12,11 +12,11 @@
 |   Encodes chunks, graphs, and delta ops directly via pro_binary   |
 +-------------------------------------------------------------------+
 | WalPack Engine (`lib/src/engine/`)                                |
-|   WalPack facade, CommitBuilder, Compactor, WalScanner,           |
-|   SortedKeyIndex, SecondaryIndexStore, ReadCache, Options         |
+|   WalPack facade, ContainerState, ContainerLoader, ChunkReader,   |
+|   Verifier, CommitBuilder, Compactor, WalScanner, IndexStore      |
 +-------------------------------------------------------------------+
 | Wire Format & Integrity (`lib/src/format/`, `lib/src/integrity/`) |
-|   Superblock (64B), Sorted Base TOC, Ordinal Base Index,          |
+|   Superblock (128B), Sorted Base TOC, Ordinal Base Index,         |
 |   Scatter-Gather WAL Frames, CRC32-C (slicing-by-8), XXH32        |
 +-------------------------------------------------------------------+
 | Codecs & Backends (`lib/src/codec/`, `lib/src/backend/`)          |
@@ -34,7 +34,7 @@
 
 ### Immutable Snapshot + Append-Only WAL ($O(1)$ Saves)
 `walpack` separates immutable snapshot data from append-only delta frames:
-- **Lazy Cold Open:** Opening a container reads only the 64-byte Superblock, the compact Base TOC (+ optional Base Index), and WAL frame headers/metadata sections. Large chunks and WAL blobs (`> 64 KiB`) are skipped until requested via `readChunk()` / `readChunks()`.
+- **Lazy Cold Open:** Opening a container reads only the 128-byte Superblock, the compact Base TOC (+ optional Base Index), and WAL frame headers/metadata sections (verifying `metaCrc32` on every frame). Large chunks and WAL blobs (`> 64 KiB`) are skipped until requested via `readChunk()` / `readChunks()`.
 - **$O(1)$ Commits:** Every save appends a single self-contained, CRC32-C-sealed `CommitFrame` sequentially to EOF without rewriting existing snapshot bytes.
 
 ### Scatter-Gather Zero-Copy & Algebraic CRC32-C
@@ -47,29 +47,31 @@ During `buildCommitFrameSegments`:
 ### Sorted TOC, Base Index & LSM-in-RAM Overlay
 - `compact()` always writes Base TOC keys sorted in ascending UTF-16 lexicographic order, enabling `SortedKeyIndex.fromSnapshotKeys` to reuse the key list directly on open without re-sorting.
 - Secondary indexes (`int` and UTF-8 `String`) compact into a pre-sorted ordinal-keyed Base Index (`Superblock.indexCrc32`), avoiding duplicated primary key strings on disk.
-- Live WAL mutations write into compact pending overlays (`SortedKeyIndex` + `SecondaryIndexStore`) that periodically fold into sorted base arrays (`_mergeThreshold = 256`) and immediately prune index names when all keys leave an index.
+- Live WAL mutations go into an in-memory overlay (a small pending buffer plus a sorted delta) that queries merge on the fly, so bulk inserts and interleaved write+query workloads never rebuild the sorted base; empty index names are pruned immediately.
 
 ### Read-Coalescing, LRU Cache & Native I/O (`IoStorageBackend`)
 - **`readChunks(keys)`** (and `readPrefix`, `readRange`, `readIntIndex`, `readStringIndex`): deduplicates keys, resolves cache hits, sorts misses by file offset, and merges nearby spans (gap `<= 4 KiB`, span `<= 256 KiB`) into single contiguous `readAt()` transfers under one shared lock while preserving query key order.
-- **`readCacheBytes`:** Optional byte-bounded LRU cache storing isolated unmodifiable views, automatically invalidated on writes, `sync()`, and `compact()`. Cache hits avoid both storage reads and file locks.
+- **`readCacheBytes` & `AsyncRwLock`:** Optional byte-bounded LRU cache storing isolated unmodifiable views, automatically invalidated on writes, `sync()`, and `compact()`. `WalPack` coordinates intra-isolate concurrency with a FIFO writer-preferring `AsyncRwLock`, allowing concurrent reads and lock-free cache hits even while `verifyIntegrity()` scans storage.
 - **`IoStorageBackend`:**
+  - Serializes `RandomAccessFile` operations internally, so concurrent calls (e.g. shared readers) are safe.
   - Opens file descriptors lazily on first locked I/O and tracks `_knownPos` to skip redundant `setPosition` syscalls.
   - `close()` skips redundant `flush()` when `_hasUnflushedWrites == false`.
   - `IoMode.hybrid` (default) executes `<= 256 KiB` transfers and descriptor open/close synchronously on the calling isolate to eliminate Dart VM thread-pool hops while keeping larger I/O and `flush()` async (`IoMode.sync` and `IoMode.async` are also available).
+  - On macOS/iOS, `flush()` issues `fcntl(F_FULLFSYNC)` (plain `fsync` does not flush the drive cache there) on a background isolate.
   - Coalesces small adjacent write segments (`<= 4 KiB` up to `16 KiB`) into a reusable staging buffer while passing larger buffers directly.
   - Streams unchanged snapshot chunks during compaction through `FastCopyStorageBackend.copyRangeTo` (512 KiB buffer) without decompression or recompression.
 
 ---
 
-## 3. Multi-Process Coordination (`AsyncMutex` & `GenerationAwareLockStrategy`)
+## 3. Multi-Process Coordination (`AsyncRwLock` & `TwoPhaseGenerationLockStrategy`)
 
 Sharing one `.wpk` file across multiple processes (e.g., GUI editor + background CLI/MCP agent) must remain safe even when `compact()` swaps the container inode via `rename()`:
 
-- **Intra-isolate (`AsyncMutex` + `_SharedLockSlot`):** Serializes concurrent operations on a handle and coordinates multiple handles in the same isolate via a canonical-path registry before touching OS `FileLock`s.
+- **Intra-isolate (`AsyncRwLock` + `_SharedLockSlot`):** Allows concurrent readers while serializing writers on a handle, and coordinates multiple handles in the same isolate via a canonical-path registry before touching OS `FileLock`s.
   - **POSIX `fcntl` warning:** OS `fcntl` byte-range locks are process-wide per `(pid, inode)`. Always keep all access to a container file on **one owner isolate per process** (or separate OS processes), because closing any duplicate descriptor in the same OS process drops `fcntl` locks held by that process.
 - **`AdjacentLockStrategy` (default for `openFile`):** Places `<canonicalPath>.lock` beside the container file (symlinks resolved). The location depends **only on the container path**, so every peer locks the same file regardless of `TMPDIR`, user, sandbox, or service environment, and the lock inode never changes across compactions. Read-only handles open an existing lock file without write access.
 - **`TempDirLockStrategy` (opt-in):** Places a hash-named lock file in `lockDirectory` (default `Directory.systemTemp/walpack_locks/`) to keep the container directory strictly single-file. **All peers must resolve the same lock directory**; processes with different `TMPDIR` values would lock different files and silently lose mutual exclusion, so pass an explicit shared `lockDirectory`.
-- **Generation Tracking (`GenerationAwareLockStrategy`):** Lock files persist the 8-byte `generation` at offset `0` using a non-blocking `lockSync` fast path (falling back to async `raf.lock` only on contention).
+- **Two-Phase Generation Tracking (`TwoPhaseGenerationLockStrategy`):** Lock files persist a 16-byte `[committedGen, pendingGen]` pair at offset `0` using a non-blocking `lockSync` fast path (falling back to a blocking or timed wait only on contention; other OS errors such as `ENOLCK` fail immediately). Before `rename()`, compaction records `[G, G+1]`; right after `rename()`, it records `[G+1, G+1]`. Peers seeing `pendingGen != committedGen` unconditionally reopen and inspect the disk superblock, preventing stale-inode writes and ABA generation bugs even across mid-swap crashes.
 - **Windows File Handles (`keepHandleOpen`):** Defaults to `false` on Windows (`true` on POSIX) so `IoStorageBackend` releases the OS descriptor between calls and external `compact()` `rename()` calls do not hit sharing violations. Because such a backend (a `TransientHandleStorageBackend`) always sees the newest file, every read re-checks the lock-file generation and re-syncs after an external compaction instead of resolving stale offsets.
 - **`NoLockStrategy`:** Zero-lock fast path for in-memory, Web/WASM, or strictly single-owner exclusive disk containers.
 
@@ -79,10 +81,10 @@ Sharing one `.wpk` file across multiple processes (e.g., GUI editor + background
 
 - **Incremental `sync()`:** Each handle tracks `(generation, walEndOffset, lastSeq)`. Under `GenerationAwareLockStrategy`, `sync()` checks the lock-file generation without reopening data descriptors when unchanged, seeks straight to `walEndOffset`, and applies only trailing WAL frames (`SyncAppended` / `SyncUpToDate`). If `fileLength < _walEndOffset` unexpectedly, `_syncLocked` forces a descriptor reopen before failing.
 - **Bounded Decoding (`WalPackLimits`):** Caps Base TOC sizes, entry counts, key/value lengths, WAL header sizes, frame payload sizes, raw chunk lengths, Base Index sizes, and bounded streaming `ZLibChunkCodec` output (protecting against decompression bombs) before large allocations occur.
-- **Write-time limits:** A commit whose encoded frame would exceed `maxFramePayloadBytes` / `maxIndexHeaderBytes` is rejected with `ArgumentError` before any byte is written, so no acknowledged commit can be discarded by the scanner on the next open.
-- **Rollback & Recovery:** Failed `writeSegmentsAt` / `flush` calls inside a live commit trigger immediate best-effort `truncate(_walEndOffset)` rollback. Unclean tails left after sudden power loss are bounded-scanned and truncated cleanly on writable open.
-- **Torn tail vs. mid-WAL corruption:** A failing frame is treated as a torn tail only if no intact later frame exists (the scanner searches the remaining bytes for a CRC-valid header with a plausible following `seq`). Damage followed by intact frames, CRC-valid frames that cannot be decoded (unknown flags/type, values outside the JS 53-bit range on Web), and frames above the reader's limits are reported as corruption: writable opens throw `WalPackCorruptException` instead of truncating, while `readOnly` opens serve the intact prefix and expose the damage via `WalPack.walCorruption`.
-- **Directory durability:** On POSIX, `IoStorageBackend` fsyncs the parent directory (via a tiny libc FFI binding, best-effort) after creating a container and after the compaction `rename()`, so neither a new container nor a compaction can be rolled back by power loss after success was reported. Compaction also preserves the container's permission bits, replaces the real file behind a symlink, and sweeps `*.compact.<pid>.<n>.tmp` files orphaned by crashes.
+- **Write-time & compaction limits:** `commit()` enforces `maxEntryCount`, `maxFramePayloadBytes`, and `maxIndexHeaderBytes` before writing, and `compact()` validates `maxEntryCount`, `maxTocBytes`, and `maxBaseIndexBytes` before `atomicReplace`, so no acknowledged commit or compaction can produce an unopenable container.
+- **Rollback, Recovery & Post-Swap Resilience:** Failed `writeSegmentsAt` / `flush` calls inside a live commit trigger immediate best-effort `truncate(_walEndOffset)` rollback. If a failure happens after `rename()` during compaction, `WalPack` immediately reopens and reloads from disk (or poisons the handle if reload also fails) so stale offsets can never overwrite the new file.
+- **Torn tail vs. corruption:** A failing frame is truncated as a torn tail only if no intact frame follows it (frames of newer, unsupported types count as intact, so an older reader never truncates them). A complete final frame (intact header and `COMT` trailer) that fails its CRC — power loss or bit rot — is copied to `<path>.torn.<seq>` before truncation (`WalPackStats.quarantinedTailPath`). Damage followed by intact frames, and frames above the reader's limits, are `WalPackCorruptException`: writable opens refuse to truncate, `readOnly` opens expose `WalPack.walCorruption`. Unsupported features (unknown `incompatFlags` or frame types, reserved chunk flags, JS 53-bit overflow) throw `WalPackUnsupportedException`, also without truncating.
+- **Directory durability & permissions:** On POSIX, `IoStorageBackend` creates compaction, quarantine, and backup temp files as `0600` (`O_CREAT | O_EXCL`, never following symlinks) before writing data, preserves the container's permission bits, replaces the real file behind a symlink, sweeps `*.compact.<pid>.<n>.tmp` orphans only when `<pid>` is dead and the file has been idle for 10 minutes, and fsyncs both the file and its parent directory.
 
 ---
 

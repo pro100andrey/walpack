@@ -5,10 +5,10 @@
 /// builders) are reported as [ArgumentError], [RangeError], or [StateError]
 /// instead, following Dart conventions. The complete set of subtypes is:
 /// [WalPackCorruptException], [WalPackNotFoundException],
-/// [WalPackUnsupportedVersionException], [WalPackAppIdMismatchException],
-/// [WalPackCodecException], [WalPackClosedException],
-/// [WalPackReadOnlyException], [WalPackLockException], and
-/// [WalPackConflictException].
+/// [WalPackUnsupportedException], [WalPackUnsupportedVersionException],
+/// [WalPackAppIdMismatchException], [WalPackCodecException],
+/// [WalPackClosedException], [WalPackReadOnlyException],
+/// [WalPackLockException], and [WalPackConflictException].
 sealed class WalPackException implements Exception {
   /// Creates a [WalPackException] with a descriptive [message].
   const WalPackException(this.message, [this.cause]);
@@ -64,9 +64,21 @@ final class WalPackNotFoundException extends WalPackException {
   String get _kindName => 'WalPackNotFoundException';
 }
 
+/// Thrown when a container uses a format version, incompatible flag, frame
+/// type, or 64-bit value (e.g. >53-bit integer on JavaScript) not supported by
+/// this reader or platform.
+base class WalPackUnsupportedException extends WalPackException {
+  /// Creates a [WalPackUnsupportedException].
+  const WalPackUnsupportedException(super.message, [super.cause]);
+
+  @override
+  String get _kindName => 'WalPackUnsupportedException';
+}
+
 /// Thrown when the file's format version is newer or unsupported by this
 /// version of `walpack`.
-final class WalPackUnsupportedVersionException extends WalPackException {
+final class WalPackUnsupportedVersionException
+    extends WalPackUnsupportedException {
   /// Creates a [WalPackUnsupportedVersionException].
   const WalPackUnsupportedVersionException(this.foundVersion, this.maxSupported)
     : super(

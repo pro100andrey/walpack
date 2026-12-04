@@ -72,7 +72,11 @@ void main() {
         }
 
         const keySpace = 40;
-        const codecs = [codecIdNone, codecIdLz4, codecIdZlib];
+        final codecs = [
+          codecIdNone,
+          codecIdLz4,
+          if (CodecRegistry.standard()[codecIdZlib] != null) codecIdZlib,
+        ];
 
         for (var step = 0; step < 2500; step++) {
           final action = rng.nextInt(100);

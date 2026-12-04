@@ -1,3 +1,4 @@
+import 'dart:math' show Random;
 import 'dart:typed_data';
 
 import 'storage_backend.dart';
@@ -9,7 +10,11 @@ import 'storage_backend.dart';
 /// With `trackDurability: true` it also models a volatile OS page cache: only
 /// state captured by [flush] (or an [atomicReplace]) survives
 /// [simulateCrash], so tests can detect missing or misordered flushes.
-final class MemoryStorageBackend implements FastCopyStorageBackend {
+final class MemoryStorageBackend
+    implements
+        FastCopyStorageBackend,
+        AtomicSwapLifecycleBackend,
+        QuarantineStorageBackend {
   /// Creates an empty [MemoryStorageBackend] with [initialCapacity].
   MemoryStorageBackend({
     int initialCapacity = 4096,
@@ -30,23 +35,60 @@ final class MemoryStorageBackend implements FastCopyStorageBackend {
   /// Whether unflushed writes are discarded by [simulateCrash].
   final bool trackDurability;
 
+  /// Quarantined tail bytes saved by [quarantineTornTail], keyed by `seq`.
+  final Map<int, Uint8List> quarantinedTails = {};
+
   Uint8List _buffer;
   int _length;
   Uint8List? _durable;
   var _closed = false;
 
-  /// Simulates power loss: discards every write not yet made durable by
-  /// [flush] or [atomicReplace], and reopens the backend.
+  /// Simulates power loss: discards writes not yet made durable by [flush] or
+  /// [atomicReplace], and reopens the backend.
+  ///
+  /// By default (`keepUnflushedBytes == null && random == null`) every
+  /// unflushed byte is lost. Pass [keepUnflushedBytes] to retain that many
+  /// leading unflushed bytes past the durable prefix (modeling a partial OS
+  /// writeback / torn tail), or pass [random] to retain a random prefix of
+  /// unflushed bytes.
   ///
   /// Requires `trackDurability: true`.
-  void simulateCrash() {
+  void simulateCrash({int? keepUnflushedBytes, Random? random}) {
     final durable = _durable;
     if (durable == null) {
       throw StateError('simulateCrash requires trackDurability: true');
     }
-    _buffer = Uint8List(durable.length < 64 ? 64 : durable.length)
+    if (keepUnflushedBytes != null && random != null) {
+      throw ArgumentError(
+        'Cannot specify both keepUnflushedBytes and random in simulateCrash',
+      );
+    }
+    if (keepUnflushedBytes != null) {
+      RangeError.checkNotNegative(keepUnflushedBytes, 'keepUnflushedBytes');
+    }
+
+    final unflushedTail = _length > durable.length
+        ? _length - durable.length
+        : 0;
+    final int keep;
+    if (keepUnflushedBytes != null) {
+      keep = keepUnflushedBytes > unflushedTail
+          ? unflushedTail
+          : keepUnflushedBytes;
+    } else if (random != null && unflushedTail > 0) {
+      keep = random.nextInt(unflushedTail + 1);
+    } else {
+      keep = 0;
+    }
+
+    final survivingLen = durable.length + keep;
+    final next = Uint8List(survivingLen < 64 ? 64 : survivingLen)
       ..setRange(0, durable.length, durable);
-    _length = durable.length;
+    if (keep > 0) {
+      next.setRange(durable.length, survivingLen, _buffer, durable.length);
+    }
+    _buffer = next;
+    _length = survivingLen;
     _closed = false;
   }
 
@@ -160,14 +202,23 @@ final class MemoryStorageBackend implements FastCopyStorageBackend {
   @override
   Future<void> atomicReplace(
     Future<void> Function(StorageBackend temp) buildTemp,
-  ) async {
+  ) => atomicReplaceWithHooks(buildTemp);
+
+  @override
+  Future<void> atomicReplaceWithHooks(
+    Future<void> Function(StorageBackend temp) buildTemp, {
+    void Function()? onBeforeSwap,
+    void Function()? onAfterSwap,
+  }) async {
     _ensureOpen();
     final temp = MemoryStorageBackend();
     await buildTemp(temp);
+    onBeforeSwap?.call();
     _buffer = temp._buffer;
     _length = temp._length;
     // Mirrors flush + rename + directory fsync of the file backend.
     _captureDurable();
+    onAfterSwap?.call();
   }
 
   @override
@@ -200,6 +251,22 @@ final class MemoryStorageBackend implements FastCopyStorageBackend {
   }
 
   @override
+  Future<String?> quarantineTornTail({
+    required int offset,
+    required int length,
+    required int seq,
+  }) async {
+    _ensureOpen();
+    if (length <= 0 || offset < 0 || offset + length > _length) {
+      return null;
+    }
+    quarantinedTails[seq] = Uint8List.fromList(
+      Uint8List.sublistView(_buffer, offset, offset + length),
+    );
+    return 'memory://torn/$seq';
+  }
+
+  @override
   Future<void> reopen() async {
     _ensureOpen();
   }
@@ -225,7 +292,8 @@ final class InjectedFaultException implements Exception {
 
 /// Delegating [StorageBackend] wrapper that injects partial writes, mid-write
 /// crashes, and compaction swap failures for deterministic crash-safety tests.
-final class FaultInjectionBackend implements StorageBackend {
+final class FaultInjectionBackend
+    implements AtomicSwapLifecycleBackend, QuarantineStorageBackend {
   /// Wraps [inner] with configurable fault injection triggers.
   FaultInjectionBackend(this.inner);
 
@@ -327,8 +395,15 @@ final class FaultInjectionBackend implements StorageBackend {
   @override
   Future<void> atomicReplace(
     Future<void> Function(StorageBackend temp) buildTemp,
-  ) async {
-    await inner.atomicReplace((temp) async {
+  ) => atomicReplaceWithHooks(buildTemp);
+
+  @override
+  Future<void> atomicReplaceWithHooks(
+    Future<void> Function(StorageBackend temp) buildTemp, {
+    void Function()? onBeforeSwap,
+    void Function()? onAfterSwap,
+  }) async {
+    Future<void> wrappedBuild(StorageBackend temp) async {
       await buildTemp(temp);
       if (failBeforeAtomicSwap) {
         failBeforeAtomicSwap = false;
@@ -336,13 +411,39 @@ final class FaultInjectionBackend implements StorageBackend {
           'Simulated crash before atomic compaction swap',
         );
       }
-    });
+    }
+
+    if (inner case final AtomicSwapLifecycleBackend hooked) {
+      await hooked.atomicReplaceWithHooks(
+        wrappedBuild,
+        onBeforeSwap: onBeforeSwap,
+        onAfterSwap: onAfterSwap,
+      );
+    } else {
+      await inner.atomicReplace((temp) async {
+        await wrappedBuild(temp);
+        onBeforeSwap?.call();
+      });
+      onAfterSwap?.call();
+    }
     if (failAfterAtomicSwap) {
       failAfterAtomicSwap = false;
       throw const InjectedFaultException(
         'Simulated failure after atomic compaction swap',
       );
     }
+  }
+
+  @override
+  Future<String?> quarantineTornTail({
+    required int offset,
+    required int length,
+    required int seq,
+  }) {
+    if (inner case final QuarantineStorageBackend q) {
+      return q.quarantineTornTail(offset: offset, length: length, seq: seq);
+    }
+    return Future<String?>.value();
   }
 
   @override
