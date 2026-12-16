@@ -1057,7 +1057,10 @@ void main() {
 
         final pack = await WalPack.open(
           backend: countingBackend,
-          options: WalPackOptions(lockStrategy: lockStrategy),
+          options: WalPackOptions(
+            readCacheBytes: 1 << 20,
+            lockStrategy: lockStrategy,
+          ),
         );
         addTearDown(pack.close);
         expect(await pack.readChunk('k'), _utf8('v1'));
@@ -1070,14 +1073,30 @@ void main() {
         expect((firstSync as SyncCompacted).wasReplaced, isTrue);
         expect(await pack.readChunk('k'), _utf8('v2'));
 
+        // Cached reads on ALL platforms (including transient Windows handles)
+        // must not reopen or re-read disk while `.lock` and path are unchanged.
+        final reopensBeforeReads = countingBackend.reopenCount;
+        final readsBeforeReads = countingBackend.readCount;
+        for (var i = 0; i < 5; i++) {
+          expect(await pack.readChunk('k'), _utf8('v2'));
+        }
+        expect(countingBackend.reopenCount, reopensBeforeReads);
+        expect(countingBackend.readCount, readsBeforeReads);
+
         // Subsequent idle sync ticks MUST NOT reopen the backend repeatedly!
+        // On POSIX (`keepHandleOpen: true`), idle sync also performs zero
+        // reads; on Windows (`keepHandleOpen: false`, `FileStat` without
+        // inodes), each explicit sync verifies the 128-byte Superblock once.
         final reopensAfterSync = countingBackend.reopenCount;
         final readsAfterSync = countingBackend.readCount;
         for (var i = 0; i < 5; i++) {
           expect(await pack.sync(), isA<SyncUpToDate>());
         }
         expect(countingBackend.reopenCount, reopensAfterSync);
-        expect(countingBackend.readCount, readsAfterSync);
+        expect(
+          countingBackend.readCount,
+          Platform.isWindows ? readsAfterSync + 5 : readsAfterSync,
+        );
 
         // Calling compact() heals the stale .lock to the new containerId/gen.
         await pack.compact();
@@ -1221,6 +1240,7 @@ void main() {
             path,
             createIfMissing: false,
             readOnly: true,
+            keepHandleOpen: true,
           ),
         );
         final idleReader = await WalPack.open(
