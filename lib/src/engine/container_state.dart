@@ -64,6 +64,11 @@ final class ContainerState {
   /// Latest committed sequence number.
   int lastSeq;
 
+  /// Monotonically incremented local state epoch, bumped on every frame apply,
+  /// reload, or compaction so transient-handle reads detect replacements even
+  /// when both `generation` and `lastSeq` match.
+  var epoch = 0;
+
   /// Number of live chunks currently stored in the WAL tail.
   var walChunkCount = 0;
 
@@ -109,6 +114,7 @@ final class ContainerState {
     }
     walCorruption = reloaded.scan.corruption;
     recountWalChunks();
+    epoch++;
   }
 
   /// Replaces all state from a completed local [CompactionOutput].
@@ -127,6 +133,7 @@ final class ContainerState {
     untruncatedSealedTornSeq = null;
     walCorruption = null;
     recountWalChunks();
+    epoch++;
   }
 
   /// Applies a verified [WalFrame] into the live in-memory indexes.
@@ -158,6 +165,7 @@ final class ContainerState {
       onKeyInvalidated?.call(put.key);
     }
     lastSeq = frame.seq;
+    epoch++;
   }
 
   /// Recomputes [walChunkCount] from [chunks].
@@ -185,5 +193,7 @@ final class ContainerState {
     recoveredTornBytes: recoveredTornBytes + untruncatedTornBytes,
     quarantinedTornBytes: quarantinedTornBytes,
     quarantinedTailPath: quarantinedTailPath,
+    containerId: superblock.containerId,
+    snapshotId: superblock.snapshotId,
   );
 }

@@ -185,6 +185,7 @@ Future<WalScanResult> scanWalTail({
     final isSkippable = (header.frameType & frameTypeSkippableBit) != 0;
 
     if (isSkippable) {
+      final int framePayloadCrc;
       if (payloadLen <= inlineFrameReadThreshold) {
         final bodyAndTrailer = await backend.readAt(
           payloadStart,
@@ -206,6 +207,7 @@ Future<WalScanResult> scanWalTail({
             sealed: true,
           );
         }
+        framePayloadCrc = storedPayloadCrc;
       } else {
         final trailerBytes = await backend.readAt(
           payloadStart + payloadLen,
@@ -228,6 +230,7 @@ Future<WalScanResult> scanWalTail({
             sealed: true,
           );
         }
+        framePayloadCrc = storedPayloadCrc;
       }
 
       frames.add(
@@ -238,6 +241,7 @@ Future<WalScanResult> scanWalTail({
           ops: const [],
           putChunks: const [],
           deletedKeys: const [],
+          payloadCrc32: framePayloadCrc,
         ),
       );
       cursor = frameEnd;
@@ -246,6 +250,7 @@ Future<WalScanResult> scanWalTail({
     }
 
     final DecodedFrameMetadata meta;
+    final int framePayloadCrc;
 
     if (payloadLen <= inlineFrameReadThreshold) {
       final bodyAndTrailer = await backend.readAt(
@@ -272,6 +277,7 @@ Future<WalScanResult> scanWalTail({
           sealed: true,
         );
       }
+      framePayloadCrc = storedPayloadCrc;
 
       final indexLen = readUint32Le(bodyAndTrailer);
       final storedMetaCrc = readUint32Le(bodyAndTrailer, 4);
@@ -318,6 +324,7 @@ Future<WalScanResult> scanWalTail({
       if (storedPayloadCrc == null) {
         return damaged('invalid frame trailer', frameEnd);
       }
+      framePayloadCrc = storedPayloadCrc;
 
       final prefix = await backend.readAt(payloadStart, frameMetaPrefixSize);
       final indexLen = readUint32Le(prefix);
@@ -380,6 +387,7 @@ Future<WalScanResult> scanWalTail({
         putChunks: meta.putChunks,
         deletedKeys: meta.deletedKeys,
         putIndexes: meta.putIndexes,
+        payloadCrc32: framePayloadCrc,
       ),
     );
     cursor = frameEnd;

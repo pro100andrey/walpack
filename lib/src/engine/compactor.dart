@@ -12,6 +12,7 @@ import '../format/superblock.dart';
 import '../format/toc.dart';
 import '../format/wal_frame.dart';
 import '../integrity/crc32c.dart';
+import '../integrity/walpack_id.dart';
 import 'commit_builder.dart';
 import 'index_store.dart';
 import 'options.dart';
@@ -66,6 +67,8 @@ Future<CompactionOutput> compactContainer({
   required BinaryWriterPool writerPool,
   void Function(CompactBuilder builder)? rewrite,
   int? retainOpsAfterSeq,
+  WalPackId? nextContainerId,
+  WalPackId? nextSnapshotId,
   void Function()? onBeforeSwap,
   void Function()? onAfterSwap,
 }) async {
@@ -381,6 +384,16 @@ Future<CompactionOutput> compactContainer({
     }
     newWalEndOffset = walCursor;
 
+    final resolvedContainerId =
+        nextContainerId ??
+        (currentSuperblock.containerId.isZero
+            ? WalPackId.random()
+            : currentSuperblock.containerId);
+    var resolvedSnapshotId = nextSnapshotId ?? WalPackId.random();
+    while (resolvedSnapshotId == currentSuperblock.snapshotId) {
+      resolvedSnapshotId = WalPackId.random();
+    }
+
     newSuperblock = Superblock(
       formatVersion: walPackFormatVersion,
       compatFlags: indexBytes.isEmpty ? 0 : superblockFlagHasBaseIndex,
@@ -394,6 +407,8 @@ Future<CompactionOutput> compactContainer({
       walStartOffset: walStartOffset,
       baseSeq: newBaseSeq,
       entryCount: snapshotMetas.length,
+      containerId: resolvedContainerId,
+      snapshotId: resolvedSnapshotId,
     );
 
     final sbWriter = writerPool.acquireInstance(superblockSize);

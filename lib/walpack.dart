@@ -39,4 +39,5 @@ export 'src/format/toc.dart' show ChunkMeta;
 export 'src/format/wal_frame.dart' show WalFrame, WalOp, WalOpMeta;
 export 'src/integrity/content_hash.dart';
 export 'src/integrity/crc32c.dart';
+export 'src/integrity/walpack_id.dart';
 export 'src/integrity/xxh32.dart';

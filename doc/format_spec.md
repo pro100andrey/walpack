@@ -36,7 +36,7 @@ Offset 0
 | --- | --- | --- | --- | --- |
 | `0` | 4 | `[u8; 4]` | `magic` | ASCII `"WLPK"` (`0x57 0x4C 0x50 0x4B`) |
 | `4` | 2 | `u16` | `formatVersion` | Currently `2` |
-| `6` | 2 | `u16` | `compatFlags` | Compatible feature bitmask. Bit 0: `hasBaseIndex` (`0x0001`). Unknown bits MAY be safely ignored by older v2 readers. |
+| `6` | 2 | `u16` | `compatFlags` | Compatible feature bitmask. Bit 0: `hasBaseIndex` (`0x0001`). Unknown bits MAY be safely ignored by older readers. |
 | `8` | 2 | `u16` | `incompatFlags` | Incompatible feature bitmask. Currently `0`; any unknown bit MUST cause readers to throw `WalPackUnsupportedException`. |
 | `10` | 2 | `u16` | `reserved0` | Reserved, MUST be `0`. |
 | `12` | 4 | `[u8; 4]` | `appId` | Optional 4 printable ASCII bytes (`0x00000000` if unset) |
@@ -49,15 +49,18 @@ Offset 0
 | `48` | 8 | `u64` | `walStartOffset` | Start offset of the WAL tail (`>= tocOffset + tocLength + indexLength`) |
 | `56` | 8 | `u64` | `baseSeq` | Highest transaction `seq` compacted into this snapshot (`0 .. 2^63 - 1`) |
 | `64` | 4 | `u32` | `entryCount` | Number of `ChunkMeta` entries in Base TOC |
-| `68` | 56 | `[u8; 56]` | `reserved` | Reserved for future v2.x extensions, MUST be zeroed when no unknown `compatFlags` are set |
+| `68` | 8 | `(u32, u32)` | `containerId` | 64-bit container identity (`lo`, `hi` LE); preserved across `compact()` (`0` only in pre-`0.4.0` files). |
+| `76` | 8 | `(u32, u32)` | `snapshotId` | 64-bit snapshot identity (`lo`, `hi` LE); rotated on every `compact()` (`0` only in pre-`0.4.0` files). |
+| `84` | 40 | `[u8; 40]` | `reserved` | Reserved for future extensions, MUST be zeroed when no unknown `compatFlags` are set |
 | `124` | 4 | `u32` | `superblockCrc32` | CRC32-C over bytes `0..124` |
 
 Structural invariants validated on open and `verifyIntegrity()`:
+- `containerId` and `snapshotId` MUST either both be non-zero (`0.4.0+`) or both be zero (`0.3.0`).
 - When `entryCount == 0`, `tocLength`, `hasBaseIndex`, `indexLength`, and `indexCrc32` MUST all be `0`.
 - When `entryCount > 0`, `tocLength` MUST be `> 0`.
 - When `hasBaseIndex == 0`, both `indexLength == 0` and `indexCrc32 == 0`.
 - When `hasBaseIndex == 1`, `indexLength > 0`.
-- When no unknown `compatFlags` are set, `walStartOffset == tocOffset + tocLength + indexLength` and bytes `68..124` MUST be zero. When unknown `compatFlags` are set, `walStartOffset >= tocOffset + tocLength + indexLength` is permitted so readers can skip compatible header extensions cleanly.
+- When no unknown `compatFlags` are set, `walStartOffset == tocOffset + tocLength + indexLength` and bytes `84..124` MUST be zero. When unknown `compatFlags` are set, `walStartOffset >= tocOffset + tocLength + indexLength` is permitted so readers can skip compatible header extensions cleanly.
 
 ---
 
@@ -154,16 +157,18 @@ For **skippable frames** (`frameType & 0x80 != 0`), readers verify `headerCrc32`
 
 ---
 
-## 6. Sidecar Lock File Layout (`.lock`, 16 Bytes)
+## 6. Sidecar Lock File Layout (`.lock`, 32 Bytes)
 
-Multi-process file locks (`AdjacentLockStrategy` / `TempDirLockStrategy`) store a 16-byte two-phase compaction generation pair at offset `0`:
+Multi-process file locks (`AdjacentLockStrategy` / `TempDirLockStrategy`) store a strict 32-byte two-phase compaction generation and snapshot identity record at offset `0` (shorter files are treated as uninitialized):
 
 | Offset | Size | Type | Field | Description |
 | --- | --- | --- | --- | --- |
 | `0` | 8 | `u64` | `committedGen` | Last completed compaction generation |
 | `8` | 8 | `u64` | `pendingGen` | Target generation during an active compaction swap (`committedGen + 1` before `rename()`, reset to `committedGen` after `rename()`) |
+| `16` | 8 | `(u32, u32)` | `containerId` | Container identity (`lo`, `hi` LE) |
+| `24` | 8 | `(u32, u32)` | `snapshotId` | Snapshot identity (`lo`, `hi` LE; zeroed during `onBeforeSwap`, populated on `onAfterSwap`) |
 
-If a writer crashes between writing `[G, G+1]` and completing `rename()` / updating `[G+1, G+1]`, readers observing `pendingGen != committedGen` unconditionally reopen the data file and inspect its on-disk Superblock without caching the generation, and the next writer heals the lock file back to `[diskGen, diskGen]`.
+If a writer crashes between writing `[G, G+1, cid, 0]` and completing `rename()` / updating `[G+1, G+1, cid, newSid]`, readers observing `pendingGen != committedGen` unconditionally reopen the data file and inspect its on-disk Superblock without caching the lock state, and the next writer heals the lock file back to the live Superblock state.
 
 ---
 

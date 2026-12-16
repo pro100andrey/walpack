@@ -1,5 +1,7 @@
 import 'dart:typed_data';
 
+import '../integrity/walpack_id.dart';
+
 /// Random-access I/O abstraction underlying `WalPack`.
 ///
 /// Implement this interface to host `WalPack` containers on alternative storage
@@ -104,6 +106,47 @@ abstract interface class QuarantineStorageBackend implements StorageBackend {
   });
 }
 
+/// Result of inspecting the backing path/location of a
+/// [PathIdentityStorageBackend] against the handle's currently bound storage.
+enum PathIdentityStatus {
+  /// The open handle points to the same underlying file and its metadata has
+  /// not changed outside writes performed by this handle.
+  unchanged,
+
+  /// The path now resolves to a different inode/backing object (e.g. `mv`,
+  /// `rm` + recreate, `git checkout`, `compact()`, or symlink retarget).
+  inodeChanged,
+
+  /// The same inode/backing object was modified outside this handle (e.g. a
+  /// peer WAL append or in-place `cp` / `git restore`).
+  sameInodeModified,
+
+  /// No file currently exists at the path (`ENOENT`, e.g. during a delete +
+  /// recreate window).
+  missing,
+}
+
+/// Optional [StorageBackend] capability for checking whether the underlying
+/// storage path still points to the same unmodified backing object.
+abstract interface class PathIdentityStorageBackend implements StorageBackend {
+  /// Compares the live storage path against this handle's last known metadata.
+  Future<PathIdentityStatus> checkPathIdentity();
+
+  /// Advances this handle's known metadata baseline to the snapshot most
+  /// recently observed by [checkPathIdentity] on the same backing object after
+  /// external in-place modifications ([PathIdentityStatus.sameInodeModified])
+  /// have been reconciled without calling [reopen].
+  Future<void> acknowledgePathIdentity();
+}
+
+/// Optional [StorageBackend] capability for emitting native filesystem change
+/// notifications to drive low-latency hybrid `WalPack.watch()`.
+abstract interface class WatchableStorageBackend implements StorageBackend {
+  /// Returns a stream that emits an event whenever the container path (or its
+  /// symlink target) changes on disk, or `null` if OS events are unavailable.
+  Stream<void>? watchPathEvents();
+}
+
 /// Inter-process / inter-handle concurrency locking abstraction.
 ///
 /// Note that [withSharedLock] and [withExclusiveLock] may be called
@@ -121,31 +164,32 @@ abstract interface class LockStrategy {
   Future<void> close();
 }
 
-/// Optional [LockStrategy] capability that persists the container compaction
-/// generation inside the lock descriptor itself so peers avoid reopening the
-/// data file on every commit or `sync()` check.
-abstract interface class GenerationAwareLockStrategy implements LockStrategy {
-  /// Reads the stored compaction generation (`0` if uninitialized), callable
-  /// while holding [withSharedLock] or [withExclusiveLock].
-  int readGenerationSync();
+/// Full 32-byte two-phase compaction generation and snapshot identity state
+/// persisted inside a lock file.
+typedef LockSnapshotState = ({
+  int committed,
+  int pending,
+  WalPackId containerId,
+  WalPackId snapshotId,
+});
 
-  /// Stores [generation] inside the lock descriptor, callable while holding
-  /// [withExclusiveLock].
-  void writeGenerationSync(int generation);
-}
+/// Optional [LockStrategy] capability that persists the container's two-phase
+/// compaction generation and 64-bit `containerId`/`snapshotId` inside the lock
+/// descriptor so peers detect external compactions, mid-swap crashes, and
+/// container recreations without reopening data descriptors unnecessarily.
+abstract interface class SnapshotIdentityLockStrategy implements LockStrategy {
+  /// Reads the committed/pending generations and snapshot identity while
+  /// holding [withSharedLock] or [withExclusiveLock].
+  LockSnapshotState readSnapshotStateSync();
 
-/// Optional [GenerationAwareLockStrategy] capability that records both the
-/// committed compaction generation and an in-flight pending generation in the
-/// lock descriptor so peers recover cleanly even if a process is killed between
-/// `rename()` and updating the lock file.
-abstract interface class TwoPhaseGenerationLockStrategy
-    implements GenerationAwareLockStrategy {
-  /// Reads both committed and pending generations while holding a lock.
-  ({int committed, int pending}) readGenerationStateSync();
-
-  /// Stores both [committed] and [pending] generations while holding an
-  /// exclusive lock.
-  void writeGenerationStateSync({required int committed, required int pending});
+  /// Stores the committed/pending generations and snapshot identity while
+  /// holding [withExclusiveLock].
+  void writeSnapshotStateSync({
+    required int committed,
+    required int pending,
+    required WalPackId containerId,
+    required WalPackId snapshotId,
+  });
 }
 
 /// No-op [LockStrategy] for single-process, in-memory, or read-only containers.

@@ -24,7 +24,7 @@ Built on [`pro_binary`](https://pub.dev/packages/pro_binary), `walpack` pairs an
 
 ```yaml
 dependencies:
-  walpack: ^0.3.0
+  walpack: ^0.4.0
 ```
 
 ---

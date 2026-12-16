@@ -1,3 +1,69 @@
+## 0.4.0
+
+External file replacement/rollback detection, hybrid native live `watch()`,
+dynamic symlink lock rebinding, and 64-bit container/snapshot identity inside
+`WLPK` v2 (`walPackFormatVersion = 2`).
+
+- **Breaking:** `WLPK` v2 (`walPackFormatVersion = 2`) header & lock layout:
+  - `containerId` (bytes `68..76`, preserved across `compact()`) and
+    `snapshotId` (bytes `76..84`, rotated on every `compact()`) are now stored
+    directly in the 128-byte `Superblock` (`compatFlags` stays `0` on unindexed
+    containers). Existing `0.3.0` containers (zeroed `68..84`) still open
+    cleanly and receive a permanent `containerId` on first `compact()`, while
+    legacy 64-byte `WLPK` v1 files continue to throw
+    `WalPackUnsupportedVersionException(1, 2)`; however, older `0.3.0` readers
+    cannot open `0.4.0` containers.
+  - Removed the legacy `Superblock.flags` alias.
+  - Sidecar `.lock` files use a strict 32-byte layout
+    `[committedGen, pendingGen, containerId, snapshotId]` (zero per-call
+    allocations; shorter lock files are treated as uninitialized and healed to
+    32 bytes on the next writable open/commit/compact).
+- **Breaking:** Replaced `GenerationAwareLockStrategy` and
+  `TwoPhaseGenerationLockStrategy` with a single `SnapshotIdentityLockStrategy`
+  (`LockSnapshotState`).
+- **Container & Snapshot Identity (`WalPackId`):**
+  - Added lossless 64-bit `WalPackId` (`lo`, `hi` `uint32` halves for VM/WASM/JS
+    parity) exported from `package:walpack/walpack.dart`.
+  - Added `WalPack.containerId`, `WalPack.snapshotId`, and optional
+    `WalPackStats.containerId` / `WalPackStats.snapshotId`.
+- **External Replacement, Recreation & WAL Rollback Detection:**
+  - Added `PathIdentityStorageBackend` (`PathIdentityStatus`,
+    `acknowledgePathIdentity`) with zero-allocation `statx(2)` (Linux/Android)
+    and 64-bit `stat(2)`/`lstat(2)` (Darwin) FFI checks (`FileStat` fallback on
+    Windows / legacy kernels).
+  - Eliminated phantom 0-byte `O_CREAT` file creation on `reopen()` and closed
+    the 0-byte initialization race in `WalPack.open()` by creating new
+    containers atomically inside `withExclusiveLock`.
+  - `_syncLocked()` compares full `Superblock` metadata, detects WAL shrink
+    rollbacks (`git restore` / backup copy) via `loadFullFromBackend()` instead
+    of throwing a false `Container shrank unexpectedly`, and checks the tail
+    frame header/trailer (`WalFrame.payloadCrc32`) to catch same-length in-place
+    WAL branch divergence.
+  - Revalidates POSIX reads whenever `_pendingFullReload` is set (after an
+    `ENOENT` window or mid-copy failure) so cached/lazy reads never use stale
+    offsets or cache entries.
+  - `AdjacentLockStrategy` and `TempDirLockStrategy` dynamically re-resolve
+    symlink targets (including ancestor directory and dangling symlinks) before
+    acquiring locks, preventing split-brain locking after `ln -sfn` symlink
+    retargeting with zero overhead on regular files.
+  - Added `wasReplaced` flag (default `false`) on `SyncCompacted` and
+    `CommitConflict`, and `expectedSeq` / `expectedContainerId` OCC guards on
+    `WalPack.compact()`.
+  - Fixed stale transient-handle (`keepHandleOpen: false` / `SharedMemoryStorage`)
+    batch reads and `commitWithRetry` when replacements reuse `generation` and
+    `lastSeq` via monotonic `ContainerState.epoch`.
+  - Hardened `flush()` (with `flushOnCommit: false`) to fail with
+    `WalPackNotFoundException` / `WalPackConflictException` on deleted or
+    externally replaced files (while succeeding cleanly when a cooperating peer
+    compacted the committed write), and hardened `close()` to skip flushing
+    deleted/replaced files cleanly.
+- **Hybrid Live `WalPack.watch()`:**
+  - Added `WatchableStorageBackend` and native `Directory.watch` integration in
+    `IoStorageBackend` (filtering strictly by target/symlink basename and
+    ignoring compaction/backup/torn temp files) with automatic fallback to
+    `interval` polling, burst coalescing without dropping trailing events, and
+    `ignoreMissing` / `useFileSystemEvents` options.
+
 ## 0.3.0
 
 New binary format (`WLPK` v2) and a second audit pass. Containers written by

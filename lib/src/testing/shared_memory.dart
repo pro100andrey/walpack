@@ -4,6 +4,7 @@ import '../backend/async_mutex.dart';
 import '../backend/memory_backend.dart';
 import '../backend/storage_backend.dart';
 import '../errors.dart';
+import '../integrity/walpack_id.dart';
 
 /// One in-memory "file" that several `WalPack` handles can open at once, to
 /// test multi-process behaviour (live `sync()`, `watch()`, OCC conflicts,
@@ -31,6 +32,8 @@ final class SharedMemoryStorage {
   final _mutex = AsyncMutex();
   var _committedGeneration = 0;
   var _pendingGeneration = 0;
+  WalPackId _containerId = WalPackId.zero;
+  WalPackId _snapshotId = WalPackId.zero;
 
   /// Current container bytes.
   Uint8List toBytes() => _memory.toBytes();
@@ -58,14 +61,53 @@ final class _SharedMemoryBackend
         FastCopyStorageBackend,
         TransientHandleStorageBackend,
         AtomicSwapLifecycleBackend,
-        QuarantineStorageBackend {
-  _SharedMemoryBackend(this._inner);
+        QuarantineStorageBackend,
+        PathIdentityStorageBackend {
+  _SharedMemoryBackend(this._inner)
+    : _knownMutationEpoch = _inner.mutationEpoch,
+      _knownReplaceEpoch = _inner.replaceEpoch;
 
   final MemoryStorageBackend _inner;
+  var _knownMutationEpoch = 0;
+  var _knownReplaceEpoch = 0;
+  var _checkedMutationEpoch = 0;
+  var _hasCheckedMutationEpoch = false;
   var _closed = false;
 
   @override
   bool get reopensOnEachAccess => true;
+
+  void _syncEpochs() {
+    _knownMutationEpoch = _inner.mutationEpoch;
+    _knownReplaceEpoch = _inner.replaceEpoch;
+    _hasCheckedMutationEpoch = false;
+  }
+
+  @override
+  Future<PathIdentityStatus> checkPathIdentity() async {
+    _ensureOpen();
+    if (_inner.replaceEpoch != _knownReplaceEpoch) {
+      _hasCheckedMutationEpoch = false;
+      return .inodeChanged;
+    }
+    final currentMutation = _inner.mutationEpoch;
+    if (currentMutation != _knownMutationEpoch) {
+      _checkedMutationEpoch = currentMutation;
+      _hasCheckedMutationEpoch = true;
+      return .sameInodeModified;
+    }
+    _hasCheckedMutationEpoch = false;
+    return .unchanged;
+  }
+
+  @override
+  Future<void> acknowledgePathIdentity() async {
+    _ensureOpen();
+    if (_hasCheckedMutationEpoch && _inner.replaceEpoch == _knownReplaceEpoch) {
+      _knownMutationEpoch = _checkedMutationEpoch;
+      _hasCheckedMutationEpoch = false;
+    }
+  }
 
   void _ensureOpen() {
     if (_closed) {
@@ -86,15 +128,17 @@ final class _SharedMemoryBackend
   }
 
   @override
-  Future<void> writeSegmentsAt(int offset, List<Uint8List> segments) {
+  Future<void> writeSegmentsAt(int offset, List<Uint8List> segments) async {
     _ensureOpen();
-    return _inner.writeSegmentsAt(offset, segments);
+    await _inner.writeSegmentsAt(offset, segments);
+    _syncEpochs();
   }
 
   @override
-  Future<void> truncate(int newLength) {
+  Future<void> truncate(int newLength) async {
     _ensureOpen();
-    return _inner.truncate(newLength);
+    await _inner.truncate(newLength);
+    _syncEpochs();
   }
 
   @override
@@ -106,9 +150,10 @@ final class _SharedMemoryBackend
   @override
   Future<void> atomicReplace(
     Future<void> Function(StorageBackend temp) buildTemp,
-  ) {
+  ) async {
     _ensureOpen();
-    return _inner.atomicReplace(buildTemp);
+    await _inner.atomicReplace(buildTemp);
+    _syncEpochs();
   }
 
   @override
@@ -116,13 +161,14 @@ final class _SharedMemoryBackend
     Future<void> Function(StorageBackend temp) buildTemp, {
     void Function()? onBeforeSwap,
     void Function()? onAfterSwap,
-  }) {
+  }) async {
     _ensureOpen();
-    return _inner.atomicReplaceWithHooks(
+    await _inner.atomicReplaceWithHooks(
       buildTemp,
       onBeforeSwap: onBeforeSwap,
       onAfterSwap: onAfterSwap,
     );
+    _syncEpochs();
   }
 
   @override
@@ -152,13 +198,16 @@ final class _SharedMemoryBackend
   }
 
   @override
-  Future<void> reopen() async => _ensureOpen();
+  Future<void> reopen() async {
+    _ensureOpen();
+    _syncEpochs();
+  }
 
   @override
   Future<void> close() async => _closed = true;
 }
 
-final class _SharedMemoryLock implements TwoPhaseGenerationLockStrategy {
+final class _SharedMemoryLock implements SnapshotIdentityLockStrategy {
   _SharedMemoryLock(this._storage);
 
   final SharedMemoryStorage _storage;
@@ -193,46 +242,37 @@ final class _SharedMemoryLock implements TwoPhaseGenerationLockStrategy {
       _run(action, exclusive: true);
 
   @override
-  int readGenerationSync() {
+  LockSnapshotState readSnapshotStateSync() {
     if (!_held) {
       throw const WalPackLockException(
-        'readGenerationSync must be called while holding lock',
-      );
-    }
-    return _storage._committedGeneration;
-  }
-
-  @override
-  ({int committed, int pending}) readGenerationStateSync() {
-    if (!_held) {
-      throw const WalPackLockException(
-        'readGenerationStateSync must be called while holding lock',
+        'readSnapshotStateSync must be called while holding lock',
       );
     }
     return (
       committed: _storage._committedGeneration,
       pending: _storage._pendingGeneration,
+      containerId: _storage._containerId,
+      snapshotId: _storage._snapshotId,
     );
   }
 
   @override
-  void writeGenerationSync(int generation) =>
-      writeGenerationStateSync(committed: generation, pending: generation);
-
-  @override
-  void writeGenerationStateSync({
+  void writeSnapshotStateSync({
     required int committed,
     required int pending,
+    required WalPackId containerId,
+    required WalPackId snapshotId,
   }) {
     if (!_exclusive) {
       throw const WalPackLockException(
-        'writeGenerationStateSync must be called while holding an exclusive '
-        'lock',
+        'writeSnapshotStateSync must be called while holding an exclusive lock',
       );
     }
     _storage
       .._committedGeneration = committed
-      .._pendingGeneration = pending;
+      .._pendingGeneration = pending
+      .._containerId = containerId
+      .._snapshotId = snapshotId;
   }
 
   @override

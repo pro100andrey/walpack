@@ -8,7 +8,9 @@ import '../backend/async_mutex.dart';
 import '../backend/storage_backend.dart';
 import '../errors.dart';
 import '../integrity/crc32c.dart';
+import '../integrity/walpack_id.dart';
 import '../integrity/xxh32.dart';
+import 'posix_fs.dart';
 
 /// Creates the default [AdjacentLockStrategy] for a file at [path].
 ///
@@ -52,9 +54,10 @@ final class _SharedLockSlot {
   bool readOnly;
   final mutex = AsyncMutex();
 
-  /// 16-byte two-phase generation state:
-  /// `[committedGen: u64 LE, pendingGen: u64 LE]`.
-  final genBuf = Uint8List(16);
+  /// 32-byte two-phase generation & snapshot identity state:
+  /// `[committedGen: u64 LE, pendingGen: u64 LE, containerId: (u32, u32) LE,
+  /// snapshotId: (u32, u32) LE]`.
+  final genBuf = Uint8List(32);
   late final genView = ByteData.sublistView(genBuf);
   RandomAccessFile? raf;
   var _rafWritable = false;
@@ -127,20 +130,64 @@ _SharedLockSlot _acquireLockSlot(String lockPath, {required bool readOnly}) {
 /// `FileLock` fallback) and across multiple handles within the same Dart
 /// isolate (via an isolate-wide mutex per lock file).
 ///
-/// Persists a 16-byte two-phase compaction generation pair
-/// `[committedGen, pendingGen]` inside the lock file so cooperating handles
-/// detect external compactions without reopening data descriptors
-/// unnecessarily, and still recover safely if a process crashes between
-/// `rename()` and updating the committed generation.
+/// Persists a strict 32-byte two-phase compaction generation and snapshot
+/// identity tuple `[committedGen, pendingGen, containerId, snapshotId]` inside
+/// the lock file so cooperating handles detect external compactions and
+/// recreations without reopening data descriptors unnecessarily, and still
+/// recover safely if a process crashes between `rename()` and updating the
+/// committed state.
 abstract base class _FileLockStrategyBase
-    implements TwoPhaseGenerationLockStrategy {
+    implements SnapshotIdentityLockStrategy {
   _FileLockStrategyBase(
-    String lockPath, {
+    String targetPath,
+    String Function(String canonicalTarget) lockPathBuilder, {
     required bool readOnly,
     Duration? timeout,
-  }) : _timeout = _checkTimeout(timeout),
-       _slot = _acquireLockSlot(lockPath, readOnly: readOnly),
-       _lockPath = lockPath;
+  }) : _targetPath = targetPath,
+       _absTargetPath = _normalizeAbsolutePath(targetPath),
+       _absTargetUtf8Nul = _encodeNul(_normalizeAbsolutePath(targetPath)),
+       _lockPathBuilder = lockPathBuilder,
+       _readOnly = readOnly,
+       _timeout = _checkTimeout(timeout) {
+    final initialCanonical = canonicalizePath(targetPath);
+    final initialLockPath = lockPathBuilder(initialCanonical);
+    PosixFs.statPath(
+      _absTargetPath,
+      _probeStat,
+      utf8PathNul: _absTargetUtf8Nul,
+      followLinks: false,
+    );
+    _wasDirectSymlink = _probeStat.isSymlink;
+    _hasAncestorSymlink =
+        !Platform.isWindows &&
+        !_wasDirectSymlink &&
+        initialCanonical != _absTargetPath;
+    if (_hasAncestorSymlink) {
+      PosixFs.statPath(
+        _absTargetPath,
+        _probeStat,
+        utf8PathNul: _absTargetUtf8Nul,
+      );
+      _lastTargetExists = _probeStat.exists;
+      _lastTargetHasInode = _probeStat.hasInode;
+      _lastTargetDev = _probeStat.dev;
+      _lastTargetIno = _probeStat.ino;
+    }
+    _lockPath = initialLockPath;
+    _slot = _acquireLockSlot(initialLockPath, readOnly: readOnly);
+  }
+
+  static String _normalizeAbsolutePath(String targetPath) {
+    if (Platform.isWindows) {
+      return File(targetPath.replaceAll('/', r'\')).absolute.path;
+    }
+    return Uri.file(File(targetPath).absolute.path).toFilePath();
+  }
+
+  static Uint8List _encodeNul(String path) {
+    final encoded = utf8.encode(path);
+    return Uint8List(encoded.length + 1)..setRange(0, encoded.length, encoded);
+  }
 
   static Duration? _checkTimeout(Duration? timeout) {
     if (timeout != null && timeout.isNegative) {
@@ -149,13 +196,81 @@ abstract base class _FileLockStrategyBase
     return timeout;
   }
 
-  final String _lockPath;
+  final String _targetPath;
+  final String _absTargetPath;
+  final Uint8List _absTargetUtf8Nul;
+  final String Function(String canonicalTarget) _lockPathBuilder;
+  final bool _readOnly;
 
   /// Maximum time to wait for a contended OS lock (`null` waits forever).
   final Duration? _timeout;
-  final _SharedLockSlot _slot;
+  final _probeStat = PathStatSnapshot();
+  var _wasDirectSymlink = false;
+  var _hasAncestorSymlink = false;
+  var _lastTargetExists = false;
+  var _lastTargetHasInode = false;
+  var _lastTargetDev = 0;
+  var _lastTargetIno = 0;
+  late String _lockPath;
+  late _SharedLockSlot _slot;
+  _SharedLockSlot? _heldSlot;
   var _closed = false;
   _LockHoldMode _holdMode = .none;
+
+  String? _recheckLockPathIfSymlinkChanged() {
+    PosixFs.statPath(
+      _absTargetPath,
+      _probeStat,
+      utf8PathNul: _absTargetUtf8Nul,
+      followLinks: false,
+    );
+    final isLinkNow = _probeStat.isSymlink;
+    if (!_wasDirectSymlink && !isLinkNow && !_hasAncestorSymlink) {
+      return null;
+    }
+    if (!_wasDirectSymlink && !isLinkNow && _hasAncestorSymlink) {
+      PosixFs.statPath(
+        _absTargetPath,
+        _probeStat,
+        utf8PathNul: _absTargetUtf8Nul,
+      );
+      if (_probeStat.exists == _lastTargetExists &&
+          (!_probeStat.exists ||
+              (_probeStat.hasInode &&
+                  _lastTargetHasInode &&
+                  _probeStat.dev == _lastTargetDev &&
+                  _probeStat.ino == _lastTargetIno))) {
+        return null;
+      }
+      _lastTargetExists = _probeStat.exists;
+      _lastTargetHasInode = _probeStat.hasInode;
+      _lastTargetDev = _probeStat.dev;
+      _lastTargetIno = _probeStat.ino;
+    }
+    _wasDirectSymlink = isLinkNow;
+    final canonical = canonicalizePath(_targetPath);
+    if (!Platform.isWindows && !isLinkNow) {
+      _hasAncestorSymlink = canonical != _absTargetPath;
+    }
+    final nextLockPath = _lockPathBuilder(canonical);
+    return nextLockPath == _lockPath ? null : nextLockPath;
+  }
+
+  Future<void> _switchToLockPath(String nextLockPath) async {
+    if (_closed || nextLockPath == _lockPath) {
+      return;
+    }
+    final oldSlot = _slot;
+    final oldLockPath = _lockPath;
+    final nextSlot = _acquireLockSlot(nextLockPath, readOnly: _readOnly);
+    _slot = nextSlot;
+    _lockPath = nextLockPath;
+    await oldSlot.releaseRef(() {
+      if (identical(_processLockRegistry[oldLockPath], oldSlot)) {
+        _processLockRegistry.remove(oldLockPath);
+      }
+    });
+  }
 
   @override
   Future<T> withSharedLock<T>(Future<T> Function() action) =>
@@ -166,54 +281,66 @@ abstract base class _FileLockStrategyBase
       _runWithMode(.exclusive, .blockingExclusive, .exclusive, action);
 
   @override
-  int readGenerationSync() => readGenerationStateSync().committed;
-
-  @override
-  ({int committed, int pending}) readGenerationStateSync() {
+  LockSnapshotState readSnapshotStateSync() {
     if (_holdMode == .none) {
       throw const WalPackLockException(
-        'readGenerationStateSync must be called while holding lock',
+        'readSnapshotStateSync must be called while holding lock',
       );
     }
-    final raf = _slot.raf;
+    final slot = _heldSlot ?? _slot;
+    final raf = slot.raf;
     if (raf == null) {
-      return (committed: 0, pending: 0);
+      return (
+        committed: 0,
+        pending: 0,
+        containerId: WalPackId.zero,
+        snapshotId: WalPackId.zero,
+      );
     }
     raf.setPositionSync(0);
-    final read = raf.readIntoSync(_slot.genBuf);
-    if (read < 8) {
-      return (committed: 0, pending: 0);
+    final read = raf.readIntoSync(slot.genBuf);
+    if (read < 32) {
+      return (
+        committed: 0,
+        pending: 0,
+        containerId: WalPackId.zero,
+        snapshotId: WalPackId.zero,
+      );
     }
-    final cLo = _slot.genView.getUint32(0, .little);
-    final cHi = _slot.genView.getUint32(4, .little);
+    final cLo = slot.genView.getUint32(0, .little);
+    final cHi = slot.genView.getUint32(4, .little);
     final committed = cLo + cHi * 4294967296;
-    if (read < 16) {
-      return (committed: committed, pending: committed);
-    }
-    final pLo = _slot.genView.getUint32(8, .little);
-    final pHi = _slot.genView.getUint32(12, .little);
+    final pLo = slot.genView.getUint32(8, .little);
+    final pHi = slot.genView.getUint32(12, .little);
     final pending = pLo + pHi * 4294967296;
-    return (committed: committed, pending: pending);
+    final cidLo = slot.genView.getUint32(16, .little);
+    final cidHi = slot.genView.getUint32(20, .little);
+    final sidLo = slot.genView.getUint32(24, .little);
+    final sidHi = slot.genView.getUint32(28, .little);
+    return (
+      committed: committed,
+      pending: pending,
+      containerId: WalPackId(cidLo, cidHi),
+      snapshotId: WalPackId(sidLo, sidHi),
+    );
   }
 
   @override
-  void writeGenerationSync(int generation) =>
-      writeGenerationStateSync(committed: generation, pending: generation);
-
-  @override
-  void writeGenerationStateSync({
+  void writeSnapshotStateSync({
     required int committed,
     required int pending,
+    required WalPackId containerId,
+    required WalPackId snapshotId,
   }) {
     RangeError.checkNotNegative(committed, 'committed');
     RangeError.checkNotNegative(pending, 'pending');
     if (_holdMode != .exclusive) {
       throw const WalPackLockException(
-        'writeGenerationStateSync must be called while holding an exclusive '
-        'lock',
+        'writeSnapshotStateSync must be called while holding an exclusive lock',
       );
     }
-    final raf = _slot.raf;
+    final slot = _heldSlot ?? _slot;
+    final raf = slot.raf;
     if (raf == null) {
       return;
     }
@@ -221,14 +348,18 @@ abstract base class _FileLockStrategyBase
     final cHi = (committed - cLo) ~/ 4294967296;
     final pLo = pending % 4294967296;
     final pHi = (pending - pLo) ~/ 4294967296;
-    _slot.genView
+    slot.genView
       ..setUint32(0, cLo, .little)
       ..setUint32(4, cHi, .little)
       ..setUint32(8, pLo, .little)
-      ..setUint32(12, pHi, .little);
+      ..setUint32(12, pHi, .little)
+      ..setUint32(16, containerId.lo, .little)
+      ..setUint32(20, containerId.hi, .little)
+      ..setUint32(24, snapshotId.lo, .little)
+      ..setUint32(28, snapshotId.hi, .little);
     raf
       ..setPositionSync(0)
-      ..writeFromSync(_slot.genBuf);
+      ..writeFromSync(slot.genBuf);
   }
 
   Future<T> _runWithMode<T>(
@@ -236,80 +367,117 @@ abstract base class _FileLockStrategyBase
     FileLock blockingMode,
     _LockHoldMode holdMode,
     Future<T> Function() action,
-  ) {
-    if (_closed) {
-      return Future<T>.error(
-        const WalPackLockException('LockStrategy has been closed'),
-      );
-    }
-    return _slot.mutex.synchronized(() async {
-      final RandomAccessFile raf;
-      try {
-        raf = _slot.ensureOpenSync();
-      } on FileSystemException catch (error) {
-        if (holdMode == .shared &&
-            _slot.readOnly &&
-            !File(_lockPath).existsSync()) {
-          // Read-only access where the lock file cannot be created (e.g. a
-          // read-only directory): no peer with the same permissions can
-          // create it either, so proceed unlocked. Readers never truncate
-          // or write, so a concurrent torn append is simply ignored.
-          _holdMode = holdMode;
-          try {
-            return await action();
-          } finally {
-            _holdMode = .none;
-          }
-        }
-        throw WalPackLockException(
-          'Failed to open lock file $_lockPath',
-          error,
-        );
+  ) async {
+    while (true) {
+      if (_closed) {
+        throw const WalPackLockException('LockStrategy has been closed');
       }
-      try {
-        try {
-          raf.lockSync(nonBlockingMode);
-        } on FileSystemException catch (error) {
-          if (!isLockContentionError(error)) {
-            throw WalPackLockException(
-              'Failed to acquire file lock on $_lockPath',
-              error,
-            );
-          }
-          final timeout = _timeout;
-          if (timeout == null) {
-            await raf.lock(blockingMode);
-          } else {
-            await _lockWithTimeout(raf, nonBlockingMode, timeout);
-          }
+      final nextPath = _recheckLockPathIfSymlinkChanged();
+      if (nextPath != null) {
+        await _switchToLockPath(nextPath);
+        if (_closed) {
+          throw const WalPackLockException('LockStrategy has been closed');
         }
-      } on WalPackLockException {
-        rethrow;
-      } on Object catch (error) {
-        throw WalPackLockException(
-          'Failed to acquire file lock on $_lockPath',
-          error,
-        );
       }
+      final slot = _slot;
+      final lockPath = _lockPath;
+      String? retryWithPath;
+      late T result;
+      await slot.mutex.synchronized(() async {
+        if (_closed) {
+          throw const WalPackLockException('LockStrategy has been closed');
+        }
+        // If another call or symlink retarget changed the target path while we
+        // waited on this mutex, release and retry on the new slot.
+        final rechecked = _recheckLockPathIfSymlinkChanged();
+        if (rechecked != null) {
+          retryWithPath = rechecked;
+          return;
+        }
+        if (!identical(slot, _slot)) {
+          retryWithPath = _lockPath;
+          return;
+        }
 
-      _holdMode = holdMode;
-      try {
-        return await action();
-      } finally {
-        _holdMode = .none;
+        final RandomAccessFile raf;
         try {
-          raf.unlockSync();
-        } on Object {
-          // Best-effort unlock.
+          raf = slot.ensureOpenSync();
+        } on FileSystemException catch (error) {
+          if (holdMode == .shared &&
+              slot.readOnly &&
+              !File(lockPath).existsSync()) {
+            // Read-only access where the lock file cannot be created (e.g. a
+            // read-only directory): no peer with the same permissions can
+            // create it either, so proceed unlocked. Readers never truncate
+            // or write, so a concurrent torn append is simply ignored.
+            _heldSlot = slot;
+            _holdMode = holdMode;
+            try {
+              result = await action();
+              return;
+            } finally {
+              _holdMode = .none;
+              _heldSlot = null;
+            }
+          }
+          throw WalPackLockException(
+            'Failed to open lock file $lockPath',
+            error,
+          );
         }
+        try {
+          try {
+            raf.lockSync(nonBlockingMode);
+          } on FileSystemException catch (error) {
+            if (!isLockContentionError(error)) {
+              throw WalPackLockException(
+                'Failed to acquire file lock on $lockPath',
+                error,
+              );
+            }
+            final timeout = _timeout;
+            if (timeout == null) {
+              await raf.lock(blockingMode);
+            } else {
+              await _lockWithTimeout(raf, nonBlockingMode, timeout, lockPath);
+            }
+          }
+        } on WalPackLockException {
+          rethrow;
+        } on Object catch (error) {
+          throw WalPackLockException(
+            'Failed to acquire file lock on $lockPath',
+            error,
+          );
+        }
+
+        _heldSlot = slot;
+        _holdMode = holdMode;
+        try {
+          result = await action();
+        } finally {
+          _holdMode = .none;
+          _heldSlot = null;
+          try {
+            raf.unlockSync();
+          } on Object {
+            // Best-effort unlock.
+          }
+        }
+      });
+      if (retryWithPath != null) {
+        await _switchToLockPath(retryWithPath!);
+        continue;
       }
-    });
+      return result;
+    }
   }
 
   Future<void> _lockWithTimeout(
     RandomAccessFile raf,
     FileLock mode,
     Duration timeout,
+    String lockPath,
   ) async {
     // Monotonic clock: wall-clock jumps (NTP) must not stretch the wait.
     final elapsed = Stopwatch()..start();
@@ -319,7 +487,7 @@ abstract base class _FileLockStrategyBase
       if (remaining <= Duration.zero) {
         throw WalPackLockException(
           'Timed out after ${timeout.inMilliseconds} ms waiting for lock '
-          '$_lockPath (another process holds it)',
+          '$lockPath (another process holds it)',
         );
       }
       await Future<void>.delayed(delay < remaining ? delay : remaining);
@@ -329,7 +497,7 @@ abstract base class _FileLockStrategyBase
       } on FileSystemException catch (error) {
         if (!isLockContentionError(error)) {
           throw WalPackLockException(
-            'Failed to acquire file lock on $_lockPath',
+            'Failed to acquire file lock on $lockPath',
             error,
           );
         }
@@ -346,9 +514,11 @@ abstract base class _FileLockStrategyBase
       return;
     }
     _closed = true;
-    await _slot.releaseRef(() {
-      if (identical(_processLockRegistry[_lockPath], _slot)) {
-        _processLockRegistry.remove(_lockPath);
+    final slot = _slot;
+    final lockPath = _lockPath;
+    await slot.releaseRef(() {
+      if (identical(_processLockRegistry[lockPath], slot)) {
+        _processLockRegistry.remove(lockPath);
       }
     });
   }
@@ -426,10 +596,15 @@ final class TempDirLockStrategy extends _FileLockStrategyBase {
     String? lockDirectory,
     super.readOnly = false,
     super.timeout,
-  }) : super(_resolveTempLockPath(targetPath, lockDirectory));
+  }) : super(
+         targetPath,
+         (canonical) => _tempLockPathForCanonical(canonical, lockDirectory),
+       );
 
-  static String _resolveTempLockPath(String targetPath, String? lockDirectory) {
-    final canonical = canonicalizePath(targetPath);
+  static String _tempLockPathForCanonical(
+    String canonical,
+    String? lockDirectory,
+  ) {
     final bytes = utf8.encode(canonical);
     final h1 = xxh32(bytes).toRadixString(16).padLeft(8, '0');
     final h2 = crc32c(bytes).toRadixString(16).padLeft(8, '0');
@@ -457,5 +632,5 @@ final class AdjacentLockStrategy extends _FileLockStrategyBase {
     String targetPath, {
     super.readOnly = false,
     super.timeout,
-  }) : super('${canonicalizePath(targetPath)}.lock');
+  }) : super(targetPath, (canonical) => '$canonical.lock');
 }
