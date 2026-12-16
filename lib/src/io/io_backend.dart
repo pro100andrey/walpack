@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -6,6 +8,7 @@ import 'package:meta/meta.dart';
 import '../backend/async_mutex.dart';
 import '../backend/storage_backend.dart';
 import '../errors.dart';
+import 'file_lock_strategy.dart' show canonicalizePath;
 import 'posix_fs.dart';
 
 const _smallSegmentThreshold = 4096;
@@ -60,14 +63,23 @@ final class IoStorageBackend
         FastCopyStorageBackend,
         TransientHandleStorageBackend,
         AtomicSwapLifecycleBackend,
-        QuarantineStorageBackend {
+        QuarantineStorageBackend,
+        PathIdentityStorageBackend,
+        WatchableStorageBackend {
   IoStorageBackend._(
     this.path,
     this._raf, {
     required this.readOnly,
     required this.ioMode,
     required this.keepHandleOpen,
-  });
+    required bool allowInitialCreate,
+  }) : _allowInitialCreate = allowInitialCreate && !readOnly,
+       _utf8PathNul = _encodePathNul(path);
+
+  static Uint8List _encodePathNul(String path) {
+    final encoded = utf8.encode(path);
+    return Uint8List(encoded.length + 1)..setRange(0, encoded.length, encoded);
+  }
 
   /// Opens [path] as an [IoStorageBackend].
   ///
@@ -100,6 +112,7 @@ final class IoStorageBackend
       readOnly: readOnly,
       ioMode: ioMode,
       keepHandleOpen: keepOpen,
+      allowInitialCreate: createIfMissing && !readOnly,
     ).._needsDirectorySync = !exists;
   }
 
@@ -119,9 +132,17 @@ final class IoStorageBackend
   bool get reopensOnEachAccess => !keepHandleOpen;
 
   final _ioMutex = AsyncMutex();
+  final Uint8List _utf8PathNul;
+  final _baselineStat = PathStatSnapshot();
+  final _probeStat = PathStatSnapshot();
+  final _checkedStat = PathStatSnapshot();
   RandomAccessFile? _raf;
   var _darwinSyncFd = -1;
   Uint8List? _stagingBuffer;
+  var _hasBaselineStat = false;
+  var _hasCheckedStat = false;
+  var _allowInitialCreate = false;
+  var _hasOpenedOnce = false;
   var _closed = false;
   var _tempCounter = 0;
   var _knownPos = -1;
@@ -136,7 +157,58 @@ final class IoStorageBackend
     _needsDirectorySync = false;
   }
 
-  RandomAccessFile _requireOpen() {
+  void _probePathStat() =>
+      PosixFs.statPath(path, _probeStat, utf8PathNul: _utf8PathNul);
+
+  void _captureBaselineStat() {
+    _probePathStat();
+    if (_probeStat.exists) {
+      _baselineStat.copyFrom(_probeStat);
+      _hasBaselineStat = true;
+      _hasCheckedStat = false;
+    }
+  }
+
+  void _recordSelfMutationStat() {
+    _probePathStat();
+    if (!_probeStat.exists) {
+      return;
+    }
+    if (!_hasBaselineStat) {
+      _baselineStat.copyFrom(_probeStat);
+      _hasBaselineStat = true;
+      _hasCheckedStat = false;
+      return;
+    }
+    // Never overwrite `_baselineStat.dev/ino` if an external `mv` replaced the
+    // path with a different inode while our handle was open.
+    if (!_baselineStat.hasInode ||
+        !_probeStat.hasInode ||
+        (_probeStat.dev == _baselineStat.dev &&
+            _probeStat.ino == _baselineStat.ino)) {
+      _baselineStat
+        ..size = _probeStat.size
+        ..mtimeSec = _probeStat.mtimeSec
+        ..mtimeNsec = _probeStat.mtimeNsec
+        ..ctimeSec = _probeStat.ctimeSec
+        ..ctimeNsec = _probeStat.ctimeNsec;
+      _hasCheckedStat = false;
+    }
+  }
+
+  void _releaseOpenHandleSync() {
+    _knownPos = -1;
+    _closeDarwinSyncFd();
+    final raf = _raf;
+    _raf = null;
+    try {
+      raf?.closeSync();
+    } on Object {
+      // Best-effort cleanup of stale descriptor.
+    }
+  }
+
+  RandomAccessFile _requireOpen({bool allowCreate = false}) {
     if (_closed) {
       throw StateError('IoStorageBackend ($path) is closed');
     }
@@ -144,10 +216,32 @@ final class IoStorageBackend
     if (raf != null) {
       return raf;
     }
-    final opened = File(
-      path,
-    ).openSync(mode: readOnly ? FileMode.read : FileMode.append);
+    final canCreate = allowCreate && _allowInitialCreate && !_hasOpenedOnce;
+    if (!canCreate) {
+      _probePathStat();
+      if (!_probeStat.exists) {
+        throw WalPackNotFoundException(path);
+      }
+    } else {
+      final file = File(path);
+      if (!file.parent.existsSync()) {
+        file.parent.createSync(recursive: true);
+      }
+    }
+    final RandomAccessFile opened;
+    try {
+      opened = File(
+        path,
+      ).openSync(mode: readOnly ? FileMode.read : FileMode.append);
+    } on PathNotFoundException {
+      throw WalPackNotFoundException(path);
+    }
     _raf = opened;
+    _hasOpenedOnce = true;
+    _allowInitialCreate = false;
+    if (!_hasBaselineStat) {
+      _captureBaselineStat();
+    }
     if (!readOnly && _darwinSyncFd < 0) {
       _darwinSyncFd = PosixFs.openDarwinSyncFd(resolveReplaceTarget(path));
     }
@@ -195,6 +289,15 @@ final class IoStorageBackend
 
   @override
   Future<int> length() => _ioMutex.synchronized(() async {
+    if (_closed) {
+      throw StateError('IoStorageBackend ($path) is closed');
+    }
+    if (_raf == null && _allowInitialCreate && !_hasOpenedOnce) {
+      _probePathStat();
+      if (!_probeStat.exists) {
+        return 0;
+      }
+    }
     final raf = _requireOpen();
     try {
       return ioMode != .async ? raf.lengthSync() : await raf.length();
@@ -265,13 +368,14 @@ final class IoStorageBackend
     }
 
     return _ioMutex.synchronized(() async {
-      final raf = _requireOpen();
+      final raf = _requireOpen(allowCreate: true);
       try {
         if (_useSyncForSize(totalBytes)) {
           _writeSegmentsSync(raf, offset, segments, totalBytes);
         } else {
           await _writeSegmentsAsync(raf, offset, segments, totalBytes);
         }
+        _recordSelfMutationStat();
       } on Object {
         _knownPos = -1;
         rethrow;
@@ -445,7 +549,7 @@ final class IoStorageBackend
       return Future<void>.error(const WalPackReadOnlyException());
     }
     return _ioMutex.synchronized(() async {
-      final raf = _requireOpen();
+      final raf = _requireOpen(allowCreate: true);
       try {
         _knownPos = -1;
         if (ioMode != .async) {
@@ -453,6 +557,7 @@ final class IoStorageBackend
         } else {
           await raf.truncate(newLength);
         }
+        _recordSelfMutationStat();
       } finally {
         _releaseIfTransient();
       }
@@ -487,6 +592,7 @@ final class IoStorageBackend
           }
           _needsDirectorySync = false;
         }
+        _recordSelfMutationStat();
       } finally {
         _releaseIfTransient();
       }
@@ -581,6 +687,9 @@ final class IoStorageBackend
           await PosixFs.syncDirectoryAsync(dir);
         }
         _needsDirectorySync = false;
+        _hasOpenedOnce = true;
+        _allowInitialCreate = false;
+        _captureBaselineStat();
       });
     } on Object {
       _knownPos = -1;
@@ -681,29 +790,107 @@ final class IoStorageBackend
   }
 
   @override
+  Future<PathIdentityStatus> checkPathIdentity() => _ioMutex.synchronized(() {
+    if (_closed) {
+      throw StateError('IoStorageBackend ($path) is closed');
+    }
+    _probePathStat();
+    if (!_probeStat.exists) {
+      _hasCheckedStat = false;
+      // Release any unlinked descriptor so the process does not hold deleted
+      // inodes indefinitely while waiting for a replacement file.
+      _releaseOpenHandleSync();
+      return Future<PathIdentityStatus>.value(.missing);
+    }
+    _checkedStat.copyFrom(_probeStat);
+    _hasCheckedStat = true;
+    if (!_hasBaselineStat) {
+      return Future<PathIdentityStatus>.value(.inodeChanged);
+    }
+    if (_baselineStat.hasInode &&
+        _probeStat.hasInode &&
+        (_probeStat.dev != _baselineStat.dev ||
+            _probeStat.ino != _baselineStat.ino)) {
+      return Future<PathIdentityStatus>.value(.inodeChanged);
+    }
+    if (_probeStat.size != _baselineStat.size ||
+        _probeStat.mtimeSec != _baselineStat.mtimeSec ||
+        _probeStat.mtimeNsec != _baselineStat.mtimeNsec ||
+        _probeStat.ctimeSec != _baselineStat.ctimeSec ||
+        _probeStat.ctimeNsec != _baselineStat.ctimeNsec) {
+      return Future<PathIdentityStatus>.value(.sameInodeModified);
+    }
+    return Future<PathIdentityStatus>.value(.unchanged);
+  });
+
+  @override
+  Future<void> acknowledgePathIdentity() => _ioMutex.synchronized(() {
+    if (_closed) {
+      throw StateError('IoStorageBackend ($path) is closed');
+    }
+    if (_hasCheckedStat &&
+        _hasBaselineStat &&
+        (!_baselineStat.hasInode ||
+            !_checkedStat.hasInode ||
+            (_checkedStat.dev == _baselineStat.dev &&
+                _checkedStat.ino == _baselineStat.ino))) {
+      _baselineStat.copyFrom(_checkedStat);
+      _hasCheckedStat = false;
+    }
+    return Future<void>.value();
+  });
+
+  @override
+  Stream<void>? watchPathEvents() {
+    if (_closed || !FileSystemEntity.isWatchSupported) {
+      return null;
+    }
+    return _PathEventWatcher(path).stream;
+  }
+
+  @override
   Future<void> reopen() => _ioMutex.synchronized(() async {
     if (_closed) {
       throw StateError('IoStorageBackend ($path) is closed');
     }
+    _probePathStat();
+    if (!_probeStat.exists) {
+      _releaseOpenHandleSync();
+      throw WalPackNotFoundException(path);
+    }
+
     final oldRaf = _raf;
     _knownPos = -1;
     _closeDarwinSyncFd();
     final mode = readOnly ? FileMode.read : FileMode.append;
-    if (ioMode != .async) {
-      _raf = keepHandleOpen ? File(path).openSync(mode: mode) : null;
-      if (!readOnly && keepHandleOpen) {
-        _darwinSyncFd = PosixFs.openDarwinSyncFd(resolveReplaceTarget(path));
+    try {
+      if (ioMode != .async) {
+        _raf = keepHandleOpen ? File(path).openSync(mode: mode) : null;
+        if (!readOnly && keepHandleOpen) {
+          _darwinSyncFd = PosixFs.openDarwinSyncFd(resolveReplaceTarget(path));
+        }
+        oldRaf?.closeSync();
+      } else {
+        _raf = keepHandleOpen ? await File(path).open(mode: mode) : null;
+        if (!readOnly && keepHandleOpen) {
+          _darwinSyncFd = PosixFs.openDarwinSyncFd(resolveReplaceTarget(path));
+        }
+        if (oldRaf != null) {
+          await oldRaf.close();
+        }
       }
-      oldRaf?.closeSync();
-      return;
+    } on PathNotFoundException {
+      _raf = null;
+      try {
+        oldRaf?.closeSync();
+      } on Object {
+        // Best-effort close.
+      }
+      throw WalPackNotFoundException(path);
     }
-    _raf = keepHandleOpen ? await File(path).open(mode: mode) : null;
-    if (!readOnly && keepHandleOpen) {
-      _darwinSyncFd = PosixFs.openDarwinSyncFd(resolveReplaceTarget(path));
-    }
-    if (oldRaf != null) {
-      await oldRaf.close();
-    }
+    _hasOpenedOnce = true;
+    _allowInitialCreate = false;
+    _captureBaselineStat();
   });
 
   @override
@@ -726,12 +913,13 @@ final class IoStorageBackend
   });
 }
 
-/// Resolves [path] to its symlink target when [path] is a symlink.
+/// Resolves [path] to its symlink target when [path] is a symlink (including
+/// dangling symlinks whose target does not yet exist).
 @internal
 String resolveReplaceTarget(String path) {
   try {
     if (FileSystemEntity.isLinkSync(path)) {
-      return File(path).resolveSymbolicLinksSync();
+      return canonicalizePath(path);
     }
   } on Object {
     // Fall back to the literal path.
@@ -814,5 +1002,169 @@ void _sweepStaleCompactionTemps(String targetPath) {
     }
   } on Object {
     // Sweeping is best-effort housekeeping.
+  }
+}
+
+String _pathBasename(String filePath) {
+  final slash = filePath.lastIndexOf('/');
+  final backslash = Platform.isWindows ? filePath.lastIndexOf(r'\') : -1;
+  final cut = slash > backslash ? slash : backslash;
+  return cut < 0 ? filePath : filePath.substring(cut + 1);
+}
+
+bool _sameBasename(String a, String b) =>
+    Platform.isWindows ? a.toLowerCase() == b.toLowerCase() : a == b;
+
+final class _PathEventWatcher {
+  _PathEventWatcher(this._path)
+    : _pathDir = File(File(_path).absolute.path).parent.path,
+      _pathName = _pathBasename(File(_path).absolute.path) {
+    _hasAncestorSymlink = _detectAncestorSymlink(_path);
+    _controller = StreamController<void>(
+      onListen: _startWatching,
+      onPause: _pause,
+      onResume: _resume,
+      onCancel: _cancel,
+    );
+  }
+
+  static bool _detectAncestorSymlink(String path) {
+    if (Platform.isWindows) {
+      return false;
+    }
+    try {
+      if (FileSystemEntity.isLinkSync(path)) {
+        return false;
+      }
+      final normalizedAbs = Uri.file(File(path).absolute.path).toFilePath();
+      return canonicalizePath(path) != normalizedAbs;
+    } on Object {
+      return false;
+    }
+  }
+
+  final String _path;
+  final String _pathDir;
+  final String _pathName;
+  late final bool _hasAncestorSymlink;
+  late final StreamController<void> _controller;
+  StreamSubscription<FileSystemEvent>? _primarySub;
+  StreamSubscription<FileSystemEvent>? _targetSub;
+  String? _watchedTargetDir;
+  String? _watchedTargetName;
+  var _paused = false;
+
+  Stream<void> get stream => _controller.stream;
+
+  bool _matchesName(FileSystemEvent event, String expectedName) {
+    if (_sameBasename(_pathBasename(event.path), expectedName)) {
+      return true;
+    }
+    if (event is FileSystemMoveEvent && event.destination != null) {
+      return _sameBasename(_pathBasename(event.destination!), expectedName);
+    }
+    return false;
+  }
+
+  void _bindTargetWatcher() {
+    String? nextDir;
+    String? nextName;
+    try {
+      if (FileSystemEntity.isLinkSync(_path) || _hasAncestorSymlink) {
+        final resolved = canonicalizePath(_path);
+        final resolvedDir = File(resolved).parent.path;
+        final resolvedName = _pathBasename(resolved);
+        if (Directory(resolvedDir).existsSync() &&
+            (resolvedDir != _pathDir ||
+                !_sameBasename(resolvedName, _pathName))) {
+          nextDir = resolvedDir;
+          nextName = resolvedName;
+        }
+      }
+    } on Object {
+      nextDir = null;
+      nextName = null;
+    }
+
+    if (nextDir == _watchedTargetDir && nextName == _watchedTargetName) {
+      return;
+    }
+    if (_targetSub != null) {
+      unawaited(_targetSub!.cancel());
+      _targetSub = null;
+    }
+    _watchedTargetDir = nextDir;
+    _watchedTargetName = nextName;
+    if (nextDir == null || nextName == null) {
+      return;
+    }
+    final expected = nextName;
+    try {
+      _targetSub = Directory(nextDir).watch().listen(
+        (event) {
+          if (!_controller.isClosed && _matchesName(event, expected)) {
+            _controller.add(null);
+          }
+        },
+        onError: (_) {
+          // Fall back silently to periodic watch timer on OS watch error and
+          // allow rebinding if the target directory reappears.
+          _watchedTargetDir = null;
+          _watchedTargetName = null;
+        },
+      );
+      if (_paused) {
+        _targetSub?.pause();
+      }
+    } on Object {
+      _targetSub = null;
+      _watchedTargetDir = null;
+      _watchedTargetName = null;
+    }
+  }
+
+  void _startWatching() {
+    try {
+      _primarySub = Directory(_pathDir).watch().listen(
+        (event) {
+          if (!_controller.isClosed && _matchesName(event, _pathName)) {
+            _bindTargetWatcher();
+            _controller.add(null);
+          }
+        },
+        onError: (_) {
+          // Fall back silently to periodic watch timer on OS watch error.
+        },
+      );
+    } on Object {
+      _primarySub = null;
+    }
+    _bindTargetWatcher();
+  }
+
+  void _pause() {
+    _paused = true;
+    _primarySub?.pause();
+    _targetSub?.pause();
+  }
+
+  void _resume() {
+    _paused = false;
+    _primarySub?.resume();
+    _targetSub?.resume();
+  }
+
+  Future<void> _cancel() async {
+    if (_primarySub != null) {
+      await _primarySub!.cancel();
+      _primarySub = null;
+    }
+    if (_targetSub != null) {
+      await _targetSub!.cancel();
+      _targetSub = null;
+    }
+    if (!_controller.isClosed) {
+      await _controller.close();
+    }
   }
 }

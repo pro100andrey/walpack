@@ -313,7 +313,6 @@ void main() {
         final badSb = encodeSuperblock(
           const Superblock(
             formatVersion: walPackFormatVersion,
-            flags: 0,
             appId: null,
             generation: 1,
             tocOffset: 64,
@@ -322,6 +321,8 @@ void main() {
             walStartOffset: 1088,
             baseSeq: 0,
             entryCount: 1,
+            containerId: WalPackId(1, 1),
+            snapshotId: WalPackId(2, 2),
           ),
         );
         await expectLater(

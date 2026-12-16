@@ -521,7 +521,7 @@ void main() {
   });
 }
 
-final class _CountingLock implements GenerationAwareLockStrategy {
+final class _CountingLock implements SnapshotIdentityLockStrategy {
   _CountingLock(this.inner);
 
   final AdjacentLockStrategy inner;
@@ -538,11 +538,20 @@ final class _CountingLock implements GenerationAwareLockStrategy {
       inner.withExclusiveLock(action);
 
   @override
-  int readGenerationSync() => inner.readGenerationSync();
+  LockSnapshotState readSnapshotStateSync() => inner.readSnapshotStateSync();
 
   @override
-  void writeGenerationSync(int generation) =>
-      inner.writeGenerationSync(generation);
+  void writeSnapshotStateSync({
+    required int committed,
+    required int pending,
+    required WalPackId containerId,
+    required WalPackId snapshotId,
+  }) => inner.writeSnapshotStateSync(
+    committed: committed,
+    pending: pending,
+    containerId: containerId,
+    snapshotId: snapshotId,
+  );
 
   @override
   Future<void> close() => inner.close();

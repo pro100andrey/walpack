@@ -91,7 +91,9 @@ final class WalFrame {
     required this.putChunks,
     required this.deletedKeys,
     this.putIndexes = const {},
-  });
+    int? payloadCrc32,
+  }) : payloadCrc32 = payloadCrc32 ?? 0,
+       hasPayloadCrc32 = payloadCrc32 != null;
 
   /// Strictly monotonic transaction sequence number.
   final int seq;
@@ -113,6 +115,13 @@ final class WalFrame {
 
   /// Secondary index updates attached to puts in this frame keyed by chunk key.
   final Map<String, ChunkIndexData> putIndexes;
+
+  /// CRC32-C checksum of the entire encoded frame payload stored in the 8-byte
+  /// `COMT` trailer (`0` if constructed without a trailer checksum).
+  final int payloadCrc32;
+
+  /// Whether [payloadCrc32] was populated from an encoded or scanned frame.
+  final bool hasPayloadCrc32;
 
   @override
   String toString() =>
@@ -693,6 +702,7 @@ EncodedCommitFrame buildCommitFrameSegments({
         putIndexes: putIndexes.isEmpty
             ? const {}
             : Map<String, ChunkIndexData>.unmodifiable(putIndexes),
+        payloadCrc32: payloadCrc32,
       ),
     );
   } finally {
@@ -781,17 +791,18 @@ EncodedCommitFrame buildSingleOpFrameBytes({
     backpatchUint32Le(writer, frameHeaderSize + 4, metaCrc);
 
     final List<Uint8List> segments;
+    final int framePayloadCrc;
     if (useCopy) {
       if (storedLen > 0) {
         writer.writeBytes(storedBytes);
       }
-      final payloadCrc = crc32c(
+      framePayloadCrc = crc32c(
         writer.toBytes(),
         frameHeaderSize,
         frameHeaderSize + payloadLen,
       );
       writer
-        ..writeUint32(payloadCrc, .little)
+        ..writeUint32(framePayloadCrc, .little)
         ..writeUint8(walTrailerMagic0)
         ..writeUint8(walTrailerMagic1)
         ..writeUint8(walTrailerMagic2)
@@ -806,11 +817,11 @@ EncodedCommitFrame buildSingleOpFrameBytes({
       var crcAcc = crc32cUpdate(crc32cInitial, metaView);
       crcAcc =
           crc32cCombine(crc32cFinalize(crcAcc), opCrc, storedLen) ^ 0xFFFFFFFF;
-      final payloadCrc = crc32cFinalize(crcAcc);
+      framePayloadCrc = crc32cFinalize(crcAcc);
 
       writer
         ..writeView(storedBytes)
-        ..writeUint32(payloadCrc, .little)
+        ..writeUint32(framePayloadCrc, .little)
         ..writeUint8(walTrailerMagic0)
         ..writeUint8(walTrailerMagic1)
         ..writeUint8(walTrailerMagic2)
@@ -847,6 +858,7 @@ EncodedCommitFrame buildSingleOpFrameBytes({
         ops: List<WalOpMeta>.unmodifiable([opMeta]),
         putChunks: const [],
         deletedKeys: const [],
+        payloadCrc32: framePayloadCrc,
       ),
     );
   } finally {

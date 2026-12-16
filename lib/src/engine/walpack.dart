@@ -13,6 +13,7 @@ import '../format/superblock.dart';
 import '../format/toc.dart';
 import '../format/wal_frame.dart';
 import '../integrity/crc32c.dart';
+import '../integrity/walpack_id.dart';
 import '../io/io_stub.dart' if (dart.library.io) '../io/io_native.dart';
 import 'chunk_reader.dart';
 import 'commit_builder.dart';
@@ -42,6 +43,8 @@ final class WalPack {
     required CodecRegistry codecs,
     required BinaryWriterPool writerPool,
     required ContainerState state,
+    String? path,
+    LockSnapshotState? observedLockState,
     int? knownTornTailOffset,
     int? knownTornTailFileLength,
   }) : _backend = backend,
@@ -49,10 +52,12 @@ final class WalPack {
        _options = options,
        _codecs = codecs,
        _writerPool = writerPool,
+       _path = path,
        _readCache = options.readCacheBytes > 0
            ? ChunkReadCache(options.readCacheBytes)
            : null,
        _state = state,
+       _observedLockState = observedLockState,
        _knownTornTailOffset = knownTornTailOffset,
        _knownTornTailFileLength = knownTornTailFileLength,
        _readsMustRevalidate =
@@ -89,9 +94,10 @@ final class WalPack {
         );
 
     try {
-      return await open(
+      return await _open(
         backend: backend,
         options: options.copyWith(lockStrategy: lockStrategy),
+        path: path,
       );
     } on Object catch (error) {
       await lockStrategy.close();
@@ -128,6 +134,12 @@ final class WalPack {
   static Future<WalPack> open({
     required StorageBackend backend,
     WalPackOptions options = const WalPackOptions(),
+  }) => _open(backend: backend, options: options);
+
+  static Future<WalPack> _open({
+    required StorageBackend backend,
+    required WalPackOptions options,
+    String? path,
   }) async {
     final codecs = options.codecs ?? CodecRegistry.standard();
     _validateOptions(options, codecs);
@@ -148,11 +160,19 @@ final class WalPack {
     }
 
     var lockGenNeedsSync = false;
+    LockSnapshotState? observedLockState;
     final LoadedContainer initialLoaded;
 
     if (hasCrossProcessLocks) {
       final sharedLoaded = await lockStrategy.withSharedLock(() async {
-        await backend.reopen();
+        try {
+          await backend.reopen();
+        } on WalPackNotFoundException {
+          if (options.readOnly || !options.createIfMissing) {
+            rethrow;
+          }
+          return null;
+        }
         final len = await backend.length();
         if (len == 0) {
           return null;
@@ -165,8 +185,12 @@ final class WalPack {
           limits: options.limits,
         );
         if (!options.readOnly &&
-            lockGenerationNeedsSync(lockStrategy, res.superblock.generation)) {
+            lockStateNeedsSync(lockStrategy, res.superblock)) {
           lockGenNeedsSync = true;
+        }
+        final lockState = _readLockSnapshotStateFor(lockStrategy);
+        if (lockState != null && lockState.pending == lockState.committed) {
+          observedLockState = lockState;
         }
         return res;
       });
@@ -182,14 +206,20 @@ final class WalPack {
           );
         }
         initialLoaded = await lockStrategy.withExclusiveLock(() async {
-          await backend.reopen();
-          if (await backend.length() == 0) {
+          var exists = true;
+          try {
+            await backend.reopen();
+          } on WalPackNotFoundException {
+            exists = false;
+          }
+          if (!exists || await backend.length() == 0) {
             await initializeEmptyContainer(
               backend: backend,
               appId: options.appId,
               writerPool: writerPool,
               lockStrategy: lockStrategy,
             );
+            await backend.reopen();
           }
           final res = await loadFullFromBackend(
             backend: backend,
@@ -198,12 +228,11 @@ final class WalPack {
             readOnly: options.readOnly,
             limits: options.limits,
           );
-          if (lockStrategy case final GenerationAwareLockStrategy genLock) {
-            if (lockGenerationNeedsSync(genLock, res.superblock.generation)) {
-              genLock.writeGenerationSync(res.superblock.generation);
-            }
-            lockGenNeedsSync = false;
+          if (lockStateNeedsSync(lockStrategy, res.superblock)) {
+            writeLockStateForSuperblock(lockStrategy, res.superblock);
           }
+          lockGenNeedsSync = false;
+          observedLockState = _readLockSnapshotStateFor(lockStrategy);
           return res;
         });
       }
@@ -260,6 +289,14 @@ final class WalPack {
       recoveredTorn = healed.recoveredTornBytes;
       quarantinedBytes = healed.quarantinedTornBytes;
       quarantinedPath = healed.quarantinedTailPath;
+      if (hasCrossProcessLocks) {
+        observedLockState = (
+          committed: loaded.superblock.generation,
+          pending: loaded.superblock.generation,
+          containerId: loaded.superblock.containerId,
+          snapshotId: loaded.superblock.snapshotId,
+        );
+      }
     } else if (loaded.scan.hadTornTail) {
       untruncatedTorn = loaded.scan.tornBytes;
       untruncatedSealedSeq = loaded.scan.sealedTornSeq;
@@ -292,6 +329,8 @@ final class WalPack {
       codecs: codecs,
       writerPool: writerPool,
       state: state,
+      path: path,
+      observedLockState: observedLockState,
       knownTornTailOffset: knownTailOffset,
       knownTornTailFileLength: knownTailFileLength,
     );
@@ -302,17 +341,23 @@ final class WalPack {
   final WalPackOptions _options;
   final CodecRegistry _codecs;
   final BinaryWriterPool _writerPool;
+  final String? _path;
   final ChunkReadCache? _readCache;
   final _rwLock = AsyncRwLock();
   final bool _readsMustRevalidate;
   final ContainerState _state;
 
-  /// Active `watch()` streams mapped to their timer-cancel callbacks.
+  /// Active `watch()` streams mapped to their stop/cancel callbacks.
   final _watchers = <StreamController<SyncResult>, void Function()>{};
 
-  /// Lock-file generation observed by the last read revalidation (never cached
-  /// while a two-phase compaction swap is pending).
-  int? _observedLockGeneration;
+  /// Lock-file snapshot state observed by the last sync/read revalidation
+  /// (never cached while a two-phase compaction swap is pending).
+  LockSnapshotState? _observedLockState;
+
+  /// Set before reopening or when the backing path went missing (`ENOENT`) so
+  /// the next sync is guaranteed to reopen and inspect the full `Superblock`
+  /// even if an intermediate check failed on a half-written file.
+  var _pendingFullReload = false;
 
   /// Cached geometry of an unreadable tail (an untruncated torn tail, or the
   /// mid-WAL corruption a read-only handle stopped at) so `watch()` skips
@@ -345,6 +390,14 @@ final class WalPack {
 
   /// Optional 4-character ASCII application identifier (`null` if unset).
   String? get appId => _state.superblock.appId;
+
+  /// Stable 64-bit container identity preserved across [compact]
+  /// ([WalPackId.zero] only on uncompacted pre-`0.4.0` containers).
+  WalPackId get containerId => _state.superblock.containerId;
+
+  /// Per-snapshot 64-bit identity rotated on every [compact]
+  /// ([WalPackId.zero] only on uncompacted pre-`0.4.0` containers).
+  WalPackId get snapshotId => _state.superblock.snapshotId;
 
   /// Number of live chunks accessible across Base Snapshot and WAL tail.
   int get chunkCount {
@@ -512,7 +565,7 @@ final class WalPack {
     if (cache != null &&
         !_closed &&
         _poisonedError == null &&
-        !_readsMustRevalidate &&
+        !_needsReadRevalidation &&
         _rwLock.canReadImmediately) {
       final cached = cache.get(key);
       if (cached != null) {
@@ -522,12 +575,12 @@ final class WalPack {
     return _withReadAccess(() {
       _ensureOpen();
       final meta = _state.chunks[key];
-      if (meta == null && !_readsMustRevalidate) {
+      if (meta == null && !_needsReadRevalidation) {
         return Future<Uint8List?>.value();
       }
-      // Transient-handle backends must revalidate first: a peer compaction
-      // may have rewritten [key] since it was cached.
-      if (meta != null && cache != null && !_readsMustRevalidate) {
+      // Transient-handle backends (or handles with a pending reload after
+      // ENOENT / failed copy) must revalidate before serving cached bytes.
+      if (meta != null && cache != null && !_needsReadRevalidation) {
         final cached = cache.get(key);
         if (cached != null) {
           return Future<Uint8List?>.value(cached);
@@ -692,19 +745,18 @@ final class WalPack {
         _readsMustRevalidate &&
         (initialKeys.isEmpty ||
             orderedKeys.length < initialKeys.toSet().length);
-    if (misses.isEmpty && !needsMissingRevalidation) {
+    if (misses.isEmpty && !needsMissingRevalidation && !_pendingFullReload) {
       return result;
     }
 
     await _lockStrategy.withSharedLock(() async {
-      if (_readsMustRevalidate) {
-        final gen = _state.superblock.generation;
-        final seq = _state.lastSeq;
+      if (_needsReadRevalidation) {
+        final epochBefore = _state.epoch;
         await _revalidateForReadLocked();
-        if (gen != _state.superblock.generation || seq != _state.lastSeq) {
-          // State changed (peer append or compaction): re-evaluate selection
-          // and rebuild from the new generation so no stale gen-1 cache hits
-          // are ever mixed with gen-2 reads.
+        if (epochBefore != _state.epoch) {
+          // State changed (peer append, compaction, or external replacement):
+          // re-evaluate selection and rebuild from the new state so no stale
+          // cache hits or offsets are ever mixed across snapshots.
           resolve(selectKeys());
         }
       }
@@ -740,7 +792,7 @@ final class WalPack {
     if (cache != null &&
         !_closed &&
         _poisonedError == null &&
-        !_readsMustRevalidate &&
+        !_needsReadRevalidation &&
         _rwLock.canReadImmediately) {
       final cached = cache.get(key);
       if (cached != null) {
@@ -754,11 +806,11 @@ final class WalPack {
     return _withReadAccess(() {
       _ensureOpen();
       final meta = _state.chunks[key];
-      if (meta == null && !_readsMustRevalidate) {
+      if (meta == null && !_needsReadRevalidation) {
         return Future<T?>.value();
       }
-      // Transient-handle backends must revalidate first (see [readChunk]).
-      if (meta != null && cache != null && !_readsMustRevalidate) {
+      // Transient-handle backends (or pending reloads) must revalidate first.
+      if (meta != null && cache != null && !_needsReadRevalidation) {
         final cached = cache.get(key);
         if (cached != null) {
           return Future<T?>.value(decode(BinaryReader(cached)));
@@ -795,7 +847,7 @@ final class WalPack {
       _withReadAccess(() {
         _ensureOpen();
         final meta = _state.chunks[key];
-        if (meta == null && !_readsMustRevalidate) {
+        if (meta == null && !_needsReadRevalidation) {
           return Future<({ChunkMeta meta, Uint8List storedBytes})?>.value();
         }
         return _lockStrategy.withSharedLock(() async {
@@ -823,8 +875,11 @@ final class WalPack {
 
   /// Returns WAL frame index metadata filtered by optional `(afterSeq, toSeq]`.
   Future<List<WalFrame>> readWalFrames({int? afterSeq, int? toSeq}) =>
-      _rwLock.read(() {
+      _withReadAccess(() async {
         _ensureOpen();
+        if (_needsReadRevalidation) {
+          await _lockStrategy.withSharedLock(_revalidateForReadLocked);
+        }
         final result = <WalFrame>[];
         for (final frame in _state.walFrames) {
           if (afterSeq != null && frame.seq <= afterSeq) {
@@ -835,9 +890,7 @@ final class WalPack {
           }
           result.add(frame);
         }
-        return Future<List<WalFrame>>.value(
-          List<WalFrame>.unmodifiable(result),
-        );
+        return List<WalFrame>.unmodifiable(result);
       });
 
   /// Reads and decodes all WAL operations whose sequence numbers fall within
@@ -907,8 +960,44 @@ final class WalPack {
       return;
     }
     await _lockStrategy.withExclusiveLock(() async {
-      await _backend.flush();
-      _hasUnflushedWrites = false;
+      if (!_hasUnflushedWrites) {
+        return;
+      }
+      if (_backend case final PathIdentityStorageBackend pathBackend) {
+        final status = await pathBackend.checkPathIdentity();
+        if (status == .missing) {
+          _pendingFullReload = true;
+          throw WalPackNotFoundException(_path ?? '<container>');
+        }
+        if (status == .inodeChanged || status == .sameInodeModified) {
+          final prevSeq = _state.lastSeq;
+          final syncOutcome = await _syncLocked(
+            forceReopen: status == .inodeChanged,
+          );
+          if (_hasCrossProcessLocks &&
+              lockStateNeedsSync(_lockStrategy, _state.superblock)) {
+            writeLockStateForSuperblock(_lockStrategy, _state.superblock);
+            _observedLockState = _stateLockSnapshot();
+          }
+          if (syncOutcome is SyncCompacted) {
+            if (syncOutcome.wasReplaced || _state.lastSeq < prevSeq) {
+              throw WalPackConflictException(
+                attempts: 1,
+                expectedSeq: prevSeq,
+                actualSeq: _state.lastSeq,
+              );
+            }
+            // A cooperating peer monotonically compacted this container
+            // (including our committed writes up through `prevSeq`) and
+            // already flushed the new snapshot and directory entry.
+            return;
+          }
+        }
+      }
+      if (_hasUnflushedWrites) {
+        await _backend.flush();
+        _hasUnflushedWrites = false;
+      }
     });
   });
 
@@ -944,10 +1033,12 @@ final class WalPack {
     void Function(CommitBuilder tx) build, {
     int? expectedSeq,
     int? expectedGeneration,
+    int? expectedEpoch,
     bool? flush,
   }) => _executeCommit(
     expectedSeq: expectedSeq,
     expectedGeneration: expectedGeneration,
+    expectedEpoch: expectedEpoch,
     flush: flush,
     buildFrame: (nextSeq, offset) {
       final tx = CommitBuilder(
@@ -995,45 +1086,47 @@ final class WalPack {
     required bool? flush,
     required EncodedCommitFrame? Function(int nextSeq, int offset) buildFrame,
     int? expectedGeneration,
+    int? expectedEpoch,
   }) => _rwLock.write(() {
     _ensureOpen();
     _ensureWritable();
 
     return _lockStrategy.withExclusiveLock<CommitResult>(() async {
       final previousSeq = _state.lastSeq;
-      if (_hasCrossProcessLocks) {
+      if (_shouldSyncExternalChanges) {
         final syncOutcome = await _syncLocked();
-        if (_lockStrategy case final GenerationAwareLockStrategy genLock) {
-          if (lockGenerationNeedsSync(genLock, _state.superblock.generation)) {
-            genLock.writeGenerationSync(_state.superblock.generation);
-          }
+        if (_hasCrossProcessLocks &&
+            lockStateNeedsSync(_lockStrategy, _state.superblock)) {
+          writeLockStateForSuperblock(_lockStrategy, _state.superblock);
+          _observedLockState = _stateLockSnapshot();
         }
-        if (expectedSeq != null) {
-          switch (syncOutcome) {
-            case SyncCompacted():
+        switch (syncOutcome) {
+          case SyncCompacted(:final wasReplaced):
+            if (expectedSeq != null ||
+                expectedGeneration != null ||
+                expectedEpoch != null) {
               return CommitConflict(
-                expectedSeq: expectedSeq,
+                expectedSeq: expectedSeq ?? previousSeq,
                 actualSeq: _state.lastSeq,
                 missingFrames: const [],
                 wasCompacted: true,
+                wasReplaced: wasReplaced,
               );
-            case SyncAppended(:final frames):
-              if (_state.lastSeq != expectedSeq) {
-                final missing = expectedSeq >= previousSeq
-                    ? frames
-                    : _state.walFrames
-                          .where((f) => f.seq > expectedSeq)
-                          .toList();
-                return CommitConflict(
-                  expectedSeq: expectedSeq,
-                  actualSeq: _state.lastSeq,
-                  missingFrames: List<WalFrame>.unmodifiable(missing),
-                  wasCompacted: false,
-                );
-              }
-            case SyncUpToDate():
-              break;
-          }
+            }
+          case SyncAppended(:final frames):
+            if (expectedSeq != null && _state.lastSeq != expectedSeq) {
+              final missing = expectedSeq >= previousSeq
+                  ? frames
+                  : _state.walFrames.where((f) => f.seq > expectedSeq).toList();
+              return CommitConflict(
+                expectedSeq: expectedSeq,
+                actualSeq: _state.lastSeq,
+                missingFrames: List<WalFrame>.unmodifiable(missing),
+                wasCompacted: false,
+              );
+            }
+          case SyncUpToDate():
+            break;
         }
       }
 
@@ -1044,6 +1137,16 @@ final class WalPack {
           actualSeq: _state.lastSeq,
           missingFrames: const [],
           wasCompacted: true,
+        );
+      }
+
+      if (expectedEpoch != null && expectedEpoch != _state.epoch) {
+        return CommitConflict(
+          expectedSeq: expectedSeq ?? _state.lastSeq,
+          actualSeq: _state.lastSeq,
+          missingFrames: const [],
+          wasCompacted: true,
+          wasReplaced: true,
         );
       }
 
@@ -1386,16 +1489,18 @@ final class WalPack {
     for (var attempt = 1; ; attempt++) {
       _ensureOpen();
       _ensureWritable();
-      if (_hasCrossProcessLocks) {
+      if (_shouldSyncExternalChanges) {
         await sync();
       }
       final seq = _state.lastSeq;
       final gen = _state.superblock.generation;
+      final epoch = _state.epoch;
       final value = await read();
       final result = await _commitInternal(
         (tx) => write(tx, value),
         expectedSeq: seq,
         expectedGeneration: gen,
+        expectedEpoch: epoch,
         flush: flush,
       );
       if (result is! CommitConflict) {
@@ -1419,6 +1524,7 @@ final class WalPack {
   /// [walCorruption], the copy contains only the intact prefix, which makes
   /// this a salvage tool. See also `backupToFile` in `walpack_io`.
   Future<void> copyTo(StorageBackend destination) {
+    final mustSync = _shouldSyncExternalChanges;
     Future<void> action() {
       _ensureOpen();
       if (identical(destination, _backend)) {
@@ -1429,7 +1535,7 @@ final class WalPack {
         );
       }
       return _lockStrategy.withSharedLock(() async {
-        if (_hasCrossProcessLocks) {
+        if (mustSync) {
           await _syncLocked();
         }
         await destination.truncate(0);
@@ -1448,7 +1554,7 @@ final class WalPack {
       });
     }
 
-    return _hasCrossProcessLocks ? _rwLock.write(action) : _rwLock.read(action);
+    return mustSync ? _rwLock.write(action) : _rwLock.read(action);
   }
 
   /// Returns a consistent copy of the committed container as bytes, ready for
@@ -1465,51 +1571,110 @@ final class WalPack {
     return memory.toBytes();
   }
 
-  /// Polls for changes committed by other processes or handles and emits
-  /// every [SyncAppended] / [SyncCompacted] (never [SyncUpToDate]), including
-  /// external changes observed during explicit [sync], [commit], [compact],
-  /// or read revalidations on this handle.
+  /// Watches for changes committed by other processes or external file
+  /// replacements and emits every [SyncAppended] / [SyncCompacted] (never
+  /// [SyncUpToDate]), including external changes observed during explicit
+  /// [sync], [commit], [compact], or read revalidations on this handle.
   ///
-  /// Each tick is a cheap [sync] (a lock-file generation check plus one
-  /// length query when nothing changed). Ticks never overlap, the stream
-  /// pauses polling while paused, and it closes when this handle is closed.
-  /// Sync failures are delivered as stream errors.
+  /// When [useFileSystemEvents] is `true` (default) and the underlying backend
+  /// implements [WatchableStorageBackend], OS filesystem events (`inotify` /
+  /// `FSEvents` / `ReadDirectoryChangesW`) wake the watcher immediately while
+  /// [interval] serves as a fallback polling cadence. Burst events are
+  /// coalesced without losing trailing updates.
+  ///
+  /// When [ignoreMissing] is `true` (default), transient `ENOENT` windows (such
+  /// as `rm -f` followed by recreating the container) do not emit stream
+  /// errors; once the replacement appears, `SyncCompacted(wasReplaced: true)`
+  /// is emitted. All other sync errors are delivered as stream errors.
   Stream<SyncResult> watch({
     Duration interval = const Duration(milliseconds: 250),
+    bool ignoreMissing = true,
+    bool useFileSystemEvents = true,
   }) {
     if (interval <= Duration.zero) {
       throw ArgumentError.value(interval, 'interval', 'Must be positive');
     }
     _ensureOpen();
     Timer? timer;
+    StreamSubscription<void>? fsSub;
     var busy = false;
+    var pendingTick = false;
+    var paused = false;
     late final StreamController<SyncResult> controller;
 
+    void stop() {
+      paused = true;
+      timer?.cancel();
+      timer = null;
+      fsSub?.pause();
+    }
+
+    void cancelAll() {
+      paused = true;
+      timer?.cancel();
+      timer = null;
+      if (fsSub != null) {
+        unawaited(fsSub!.cancel());
+        fsSub = null;
+      }
+    }
+
     Future<void> tick() async {
-      if (controller.isClosed) {
-        timer?.cancel();
+      if (controller.isClosed || paused) {
         return;
       }
       if (busy) {
+        pendingTick = true;
         return;
       }
       busy = true;
       try {
-        await _syncInternal(fromWatch: true);
-      } on WalPackClosedException {
-        timer?.cancel();
-        await controller.close();
-      } on Object catch (error, stack) {
-        if (!controller.isClosed) {
-          controller.addError(error, stack);
-        }
+        do {
+          pendingTick = false;
+          if (controller.isClosed || paused) {
+            break;
+          }
+          try {
+            await _syncInternal(fromWatch: true);
+          } on WalPackClosedException {
+            cancelAll();
+            await controller.close();
+            break;
+          } on WalPackNotFoundException catch (error, stack) {
+            if (!ignoreMissing && !controller.isClosed) {
+              controller.addError(error, stack);
+            }
+          } on Object catch (error, stack) {
+            if (!controller.isClosed) {
+              controller.addError(error, stack);
+            }
+          }
+        } while (pendingTick && !controller.isClosed && !paused);
       } finally {
         busy = false;
       }
     }
 
-    void start() => timer = Timer.periodic(interval, (_) => tick());
-    void stop() => timer?.cancel();
+    void start() {
+      paused = false;
+      timer ??= Timer.periodic(interval, (_) => unawaited(tick()));
+      if (useFileSystemEvents) {
+        final existingSub = fsSub;
+        if (existingSub != null) {
+          existingSub.resume();
+        } else if (_backend case final WatchableStorageBackend watchable) {
+          final eventStream = watchable.watchPathEvents();
+          if (eventStream != null) {
+            fsSub = eventStream.listen(
+              (_) => unawaited(tick()),
+              onError: (_) {
+                // Fall back to periodic timer on watcher stream errors.
+              },
+            );
+          }
+        }
+      }
+    }
 
     controller = StreamController<SyncResult>(
       onListen: () {
@@ -1517,13 +1682,13 @@ final class WalPack {
           unawaited(controller.close());
           return;
         }
-        _watchers[controller] = stop;
+        _watchers[controller] = cancelAll;
         start();
       },
       onPause: stop,
       onResume: start,
       onCancel: () {
-        stop();
+        cancelAll();
         _watchers.remove(controller);
       },
     );
@@ -1559,15 +1724,36 @@ final class WalPack {
   ///
   /// Optionally transforms snapshot chunks via [rewrite] or retains WAL
   /// operations newer than [retainOpsAfterSeq] in the compacted WAL tail.
+  ///
+  /// When [expectedSeq] or [expectedContainerId] is provided, checks those
+  /// expectations under the exclusive lock right after syncing and throws
+  /// [WalPackConflictException] before building the temp snapshot if another
+  /// writer appended or replaced the container.
   Future<WalPackStats> compact({
     void Function(CompactBuilder builder)? rewrite,
     int? retainOpsAfterSeq,
+    int? expectedSeq,
+    WalPackId? expectedContainerId,
   }) => _rwLock.write(() {
     _ensureOpen();
     _ensureWritable();
     return _lockStrategy.withExclusiveLock(() async {
-      if (_hasCrossProcessLocks) {
+      if (_shouldSyncExternalChanges) {
         await _syncLocked(forceReopen: true);
+        if (_hasCrossProcessLocks &&
+            lockStateNeedsSync(_lockStrategy, _state.superblock)) {
+          writeLockStateForSuperblock(_lockStrategy, _state.superblock);
+          _observedLockState = _stateLockSnapshot();
+        }
+      }
+      if ((expectedContainerId != null &&
+              _state.superblock.containerId != expectedContainerId) ||
+          (expectedSeq != null && _state.lastSeq != expectedSeq)) {
+        throw WalPackConflictException(
+          attempts: 1,
+          expectedSeq: expectedSeq ?? _state.lastSeq,
+          actualSeq: _state.lastSeq,
+        );
       }
       await _compactLocked(
         rewrite: rewrite,
@@ -1582,7 +1768,7 @@ final class WalPack {
   /// and operation payload.
   Future<WalPackVerification> verifyIntegrity() async {
     _ensureOpen();
-    if (_hasCrossProcessLocks) {
+    if (_shouldSyncExternalChanges) {
       try {
         await _rwLock.write(() {
           _ensureOpen();
@@ -1630,7 +1816,24 @@ final class WalPack {
     _watchers.clear();
     try {
       if (!_options.readOnly && _hasUnflushedWrites) {
-        await _backend.flush();
+        var shouldFlush = true;
+        if (_backend case final PathIdentityStorageBackend pathBackend) {
+          try {
+            final status = await pathBackend.checkPathIdentity();
+            if (status == .missing || status == .inodeChanged) {
+              shouldFlush = false;
+            }
+          } on Object {
+            shouldFlush = false;
+          }
+        }
+        if (shouldFlush) {
+          try {
+            await _backend.flush();
+          } on WalPackNotFoundException {
+            // File disappeared externally before final flush; still close.
+          }
+        }
         _hasUnflushedWrites = false;
       }
     } finally {
@@ -1644,8 +1847,15 @@ final class WalPack {
 
   bool get _hasCrossProcessLocks => _lockStrategy is! NoLockStrategy;
 
+  bool get _shouldSyncExternalChanges =>
+      _hasCrossProcessLocks ||
+      _backend is PathIdentityStorageBackend ||
+      _pendingFullReload;
+
+  bool get _needsReadRevalidation => _readsMustRevalidate || _pendingFullReload;
+
   Future<T> _withReadAccess<T>(Future<T> Function() action) =>
-      _readsMustRevalidate ? _rwLock.write(action) : _rwLock.read(action);
+      _needsReadRevalidation ? _rwLock.write(action) : _rwLock.read(action);
 
   void _notifyWatchers(SyncResult result) {
     if (result is SyncUpToDate || _watchers.isEmpty) {
@@ -1658,37 +1868,68 @@ final class WalPack {
     }
   }
 
-  /// Re-syncs before a read when the backend re-opens the file per operation
-  /// and a peer may have replaced it via `compact()` (must hold a lock).
+  LockSnapshotState _stateLockSnapshot() => (
+    committed: _state.superblock.generation,
+    pending: _state.superblock.generation,
+    containerId: _state.superblock.containerId,
+    snapshotId: _state.superblock.snapshotId,
+  );
+
+  bool _lockStateIndicatesChange(LockSnapshotState? lockState) {
+    if (lockState == null) {
+      return _hasCrossProcessLocks;
+    }
+    if (lockState.pending != lockState.committed) {
+      return true;
+    }
+    final observed = _observedLockState;
+    if (observed != null && lockState != observed) {
+      return true;
+    }
+    if (observed != null &&
+        lockState == observed &&
+        (_backend is PathIdentityStorageBackend || lockState.committed == 0)) {
+      // Already reconciled against this exact unchanged lock state; any
+      // out-of-band file change will be caught by `checkPathIdentity()`, and
+      // any peer lock update will break `lockState == observed`.
+      return false;
+    }
+    final sb = _state.superblock;
+    return lockState.committed != sb.generation ||
+        lockState.containerId != sb.containerId ||
+        lockState.snapshotId != sb.snapshotId;
+  }
+
+  /// Re-syncs before a read when a previous `ENOENT`/failed reload left
+  /// [_pendingFullReload] set, or when the backend re-opens per operation and
+  /// a peer may have replaced or modified it (must hold a lock).
   Future<void> _revalidateForReadLocked() async {
+    if (_pendingFullReload) {
+      await _syncLocked();
+      return;
+    }
     if (!_readsMustRevalidate) {
       return;
     }
-    if (_lockStrategy case final TwoPhaseGenerationLockStrategy twoPhase) {
-      final state = twoPhase.readGenerationStateSync();
-      if (state.pending != state.committed) {
-        await _syncLocked(forceReopen: true);
+    if (_backend case final PathIdentityStorageBackend pathBackend) {
+      final pathStatus = await pathBackend.checkPathIdentity();
+      if (pathStatus != .unchanged) {
+        await _syncLocked();
         return;
       }
-      if (state.committed == _state.superblock.generation ||
-          state.committed == _observedLockGeneration) {
-        return;
-      }
+    }
+    final lockState = _readLockSnapshotStateFor(_lockStrategy);
+    if (lockState == null) {
       await _syncLocked();
-      _observedLockGeneration = state.committed;
       return;
     }
-    if (_lockStrategy case final GenerationAwareLockStrategy genLock) {
-      final lockGen = genLock.readGenerationSync();
-      if (lockGen == _state.superblock.generation ||
-          lockGen == _observedLockGeneration) {
-        return;
-      }
-      await _syncLocked();
-      _observedLockGeneration = lockGen;
+    if (lockState.pending != lockState.committed) {
+      await _syncLocked(forceReopen: true);
       return;
     }
-    await _syncLocked();
+    if (_lockStateIndicatesChange(lockState)) {
+      await _syncLocked();
+    }
   }
 
   void _ensureOpen() {
@@ -1713,89 +1954,187 @@ final class WalPack {
     bool forceReopen = false,
     bool fromWatch = false,
   }) async {
-    var needSuperblockCheck = forceReopen;
-
-    if (!forceReopen && _hasCrossProcessLocks) {
-      if (_lockStrategy case final TwoPhaseGenerationLockStrategy twoPhase) {
-        final genState = twoPhase.readGenerationStateSync();
-        if (genState.committed != _state.superblock.generation ||
-            genState.pending != genState.committed) {
-          needSuperblockCheck = true;
-          await _backend.reopen();
-        }
-      } else if (_lockStrategy case final GenerationAwareLockStrategy genLock) {
-        final lockGen = genLock.readGenerationSync();
-        if (lockGen != _state.superblock.generation) {
-          needSuperblockCheck = true;
-          await _backend.reopen();
-        }
-      } else {
-        needSuperblockCheck = true;
-        await _backend.reopen();
+    PathIdentityStorageBackend? pathBackend;
+    PathIdentityStatus? pathStatus;
+    if (_backend case final PathIdentityStorageBackend pb) {
+      pathBackend = pb;
+      pathStatus = await pb.checkPathIdentity();
+      if (pathStatus == .missing) {
+        _pendingFullReload = true;
+        throw WalPackNotFoundException(_path ?? '<container>');
       }
-    } else if (forceReopen && _hasCrossProcessLocks) {
-      await _backend.reopen();
     }
 
+    final lockState = _hasCrossProcessLocks
+        ? _readLockSnapshotStateFor(_lockStrategy)
+        : null;
+    final lockDiffers =
+        _hasCrossProcessLocks && _lockStateIndicatesChange(lockState);
+
+    var needReopen =
+        forceReopen ||
+        _pendingFullReload ||
+        pathStatus == .inodeChanged ||
+        lockDiffers;
+
+    if (needReopen) {
+      // Mark before reopen so any failure on a half-written external copy
+      // guarantees a full superblock check on the next tick or read.
+      _pendingFullReload = true;
+      await _backend.reopen();
+    } else if (pathStatus == .sameInodeModified) {
+      // Mark before inspecting length/superblock so an in-place non-atomic
+      // `cp` failure (even when `fileLength >= walEndOffset`) still forces
+      // subsequent POSIX reads to revalidate.
+      _pendingFullReload = true;
+    }
+
+    Future<void> completeSyncLockAndPathState({
+      required bool clearUnsettledLock,
+    }) async {
+      _pendingFullReload = false;
+      if (lockState != null && lockState.pending == lockState.committed) {
+        _observedLockState = lockState;
+      } else if (clearUnsettledLock) {
+        _observedLockState = null;
+      }
+      if (pathStatus == .sameInodeModified && pathBackend != null) {
+        await pathBackend.acknowledgePathIdentity();
+      }
+    }
+
+    var needSuperblockCheck =
+        needReopen || pathStatus == .sameInodeModified || _readsMustRevalidate;
+
     var fileLength = await _backend.length();
+    if (fileLength < _state.walEndOffset) {
+      needSuperblockCheck = true;
+      if (!needReopen) {
+        _pendingFullReload = true;
+        needReopen = true;
+        await _backend.reopen();
+        fileLength = await _backend.length();
+      }
+    }
+
     if (fileLength < superblockSize) {
       await readAndDecodeSuperblock(_backend, fileLength, context: 'sync');
     }
 
-    if (fileLength < _state.walEndOffset && !needSuperblockCheck) {
-      needSuperblockCheck = true;
-      if (_hasCrossProcessLocks) {
-        await _backend.reopen();
-        fileLength = await _backend.length();
-        if (fileLength < superblockSize) {
-          await readAndDecodeSuperblock(_backend, fileLength, context: 'sync');
-        }
-      }
-    }
-
+    var superblockChanged = false;
     if (needSuperblockCheck) {
       final diskSb = await readAndDecodeSuperblock(
         _backend,
         fileLength,
         context: 'sync',
       );
-      if (diskSb.generation != _state.superblock.generation) {
-        final reloaded = await loadFullFromBackend(
-          backend: _backend,
-          expectedAppId: _options.expectedAppId,
-          autoRecoverTornTail: _options.autoRecoverTornTail,
-          readOnly: _options.readOnly,
-          limits: _options.limits,
-        );
-        _state.replaceFromLoaded(reloaded);
-        final reloadedScan = reloaded.scan;
-        final unreadableTail =
-            reloadedScan.hadTornTail || reloadedScan.corruption != null;
-        _knownTornTailOffset = unreadableTail
-            ? reloadedScan.validEndOffset
-            : null;
-        _knownTornTailFileLength = !unreadableTail
-            ? null
-            : reloadedScan.hadTornTail
-            ? reloadedScan.validEndOffset + reloadedScan.tornBytes
-            : fileLength;
-        _readCache?.clear();
-        final result = SyncCompacted(
-          generation: _state.superblock.generation,
-          seq: _state.lastSeq,
-        );
-        _notifyWatchers(result);
-        return result;
+      final memSb = _state.superblock;
+      superblockChanged =
+          diskSb.generation != memSb.generation ||
+          diskSb.containerId != memSb.containerId ||
+          diskSb.snapshotId != memSb.snapshotId ||
+          diskSb.baseSeq != memSb.baseSeq ||
+          diskSb.walStartOffset != memSb.walStartOffset ||
+          diskSb.tocOffset != memSb.tocOffset ||
+          diskSb.tocLength != memSb.tocLength ||
+          diskSb.tocCrc32 != memSb.tocCrc32 ||
+          diskSb.indexLength != memSb.indexLength ||
+          diskSb.indexCrc32 != memSb.indexCrc32 ||
+          diskSb.entryCount != memSb.entryCount ||
+          diskSb.appId != memSb.appId;
+    }
+
+    final walShrank = fileLength < _state.walEndOffset;
+    var walTailDiverged = false;
+    if (!superblockChanged &&
+        !walShrank &&
+        (needReopen ||
+            pathStatus == .sameInodeModified ||
+            _readsMustRevalidate) &&
+        _state.walFrames.isNotEmpty) {
+      final lastFrame = _state.walFrames.last;
+      final headerBytes = await _backend.readAt(
+        lastFrame.fileOffset,
+        frameHeaderSize,
+      );
+      final parsedHeader = tryParseFrameHeader(headerBytes);
+      final trailerBytes = await _backend.readAt(
+        _state.walEndOffset - frameTrailerSize,
+        frameTrailerSize,
+      );
+      final trailerCrc = tryReadTrailerPayloadCrc(trailerBytes);
+      if (parsedHeader == null ||
+          parsedHeader.seq != lastFrame.seq ||
+          frameHeaderSize + parsedHeader.payloadLen + frameTrailerSize !=
+              lastFrame.frameLength ||
+          trailerCrc == null ||
+          (lastFrame.hasPayloadCrc32 && trailerCrc != lastFrame.payloadCrc32)) {
+        walTailDiverged = true;
       }
     }
 
-    if (fileLength < _state.walEndOffset) {
-      throw WalPackCorruptException(
-        'Container shrank unexpectedly from ${_state.walEndOffset} to '
-        '$fileLength bytes',
+    if (superblockChanged || walShrank || walTailDiverged) {
+      final oldSb = _state.superblock;
+      final oldLastSeq = _state.lastSeq;
+      final reloaded = await loadFullFromBackend(
+        backend: _backend,
+        expectedAppId: _options.expectedAppId,
+        autoRecoverTornTail: _options.autoRecoverTornTail,
+        readOnly: _options.readOnly,
+        limits: _options.limits,
       );
+      final upgradedFromLegacyZeroId =
+          oldSb.containerId.isZero &&
+          !reloaded.superblock.containerId.isZero &&
+          lockState != null &&
+          ((lockState.pending == lockState.committed &&
+                  lockState.committed == reloaded.superblock.generation &&
+                  lockState.containerId == reloaded.superblock.containerId &&
+                  lockState.snapshotId == reloaded.superblock.snapshotId) ||
+              (lockState.pending != lockState.committed &&
+                  lockState.committed == oldSb.generation &&
+                  lockState.pending == reloaded.superblock.generation &&
+                  lockState.containerId.isZero));
+      final sameContainer =
+          !oldSb.containerId.isZero && !reloaded.superblock.containerId.isZero
+          ? reloaded.superblock.containerId == oldSb.containerId
+          : (oldSb.containerId.isZero &&
+                    reloaded.superblock.containerId.isZero) ||
+                upgradedFromLegacyZeroId;
+      final wasReplaced =
+          !sameContainer ||
+          reloaded.superblock.generation <= oldSb.generation ||
+          reloaded.lastSeq < oldLastSeq ||
+          (!superblockChanged && walShrank) ||
+          walTailDiverged;
+
+      _state.replaceFromLoaded(reloaded);
+      _hasUnflushedWrites = false;
+      _needsTailTruncate = false;
+      final reloadedScan = reloaded.scan;
+      final unreadableTail =
+          reloadedScan.hadTornTail || reloadedScan.corruption != null;
+      _knownTornTailOffset = unreadableTail
+          ? reloadedScan.validEndOffset
+          : null;
+      _knownTornTailFileLength = !unreadableTail
+          ? null
+          : reloadedScan.hadTornTail
+          ? reloadedScan.validEndOffset + reloadedScan.tornBytes
+          : fileLength;
+      await completeSyncLockAndPathState(clearUnsettledLock: true);
+      _readCache?.clear();
+      final result = SyncCompacted(
+        generation: _state.superblock.generation,
+        seq: _state.lastSeq,
+        wasReplaced: wasReplaced,
+      );
+      _notifyWatchers(result);
+      return result;
     }
+
     if (fileLength == _state.walEndOffset) {
+      await completeSyncLockAndPathState(clearUnsettledLock: false);
       _state.untruncatedTornBytes = 0;
       _state.untruncatedSealedTornSeq = null;
       _knownTornTailOffset = null;
@@ -1806,6 +2145,7 @@ final class WalPack {
     if (fromWatch &&
         _knownTornTailOffset == _state.walEndOffset &&
         _knownTornTailFileLength == fileLength) {
+      await completeSyncLockAndPathState(clearUnsettledLock: false);
       return SyncUpToDate(seq: _state.lastSeq);
     }
 
@@ -1831,6 +2171,7 @@ final class WalPack {
       );
     }
 
+    await completeSyncLockAndPathState(clearUnsettledLock: false);
     _state.untruncatedTornBytes = scan.tornBytes;
     _state.untruncatedSealedTornSeq = scan.sealedTornSeq;
     if (scan.hadTornTail || scan.corruption != null) {
@@ -1883,15 +2224,23 @@ final class WalPack {
     int? retainOpsAfterSeq,
   }) async {
     await _quarantinePendingSealedTailLocked();
-    final currentGen = _state.superblock.generation;
+    final currentSb = _state.superblock;
+    final currentGen = currentSb.generation;
     final nextGen = currentGen + 1;
+    final nextContainerId = currentSb.containerId.isZero
+        ? WalPackId.random()
+        : currentSb.containerId;
+    var nextSnapshotId = WalPackId.random();
+    while (nextSnapshotId == currentSb.snapshotId) {
+      nextSnapshotId = WalPackId.random();
+    }
     var beforeSwapReached = false;
     var swapped = false;
 
     try {
       final output = await compactContainer(
         backend: _backend,
-        currentSuperblock: _state.superblock,
+        currentSuperblock: currentSb,
         liveChunks: _state.chunks,
         currentIndexes: _state.indexes,
         currentWalFrames: _state.walFrames,
@@ -1900,20 +2249,28 @@ final class WalPack {
         writerPool: _writerPool,
         rewrite: rewrite,
         retainOpsAfterSeq: retainOpsAfterSeq,
+        nextContainerId: nextContainerId,
+        nextSnapshotId: nextSnapshotId,
         onBeforeSwap: () {
           beforeSwapReached = true;
-          if (_lockStrategy
-              case final TwoPhaseGenerationLockStrategy twoPhase) {
-            twoPhase.writeGenerationStateSync(
+          if (_lockStrategy case final SnapshotIdentityLockStrategy snapLock) {
+            snapLock.writeSnapshotStateSync(
               committed: currentGen,
               pending: nextGen,
+              containerId: currentSb.containerId,
+              snapshotId: WalPackId.zero,
             );
           }
         },
         onAfterSwap: () {
           swapped = true;
-          if (_lockStrategy case final GenerationAwareLockStrategy genLock) {
-            genLock.writeGenerationSync(nextGen);
+          if (_lockStrategy case final SnapshotIdentityLockStrategy snapLock) {
+            snapLock.writeSnapshotStateSync(
+              committed: nextGen,
+              pending: nextGen,
+              containerId: nextContainerId,
+              snapshotId: nextSnapshotId,
+            );
           }
         },
       );
@@ -1921,14 +2278,13 @@ final class WalPack {
       _state.replaceFromCompaction(output);
       _knownTornTailOffset = null;
       _knownTornTailFileLength = null;
-      _observedLockGeneration = output.superblock.generation;
+      _pendingFullReload = false;
+      _observedLockState = _stateLockSnapshot();
       _hasUnflushedWrites = false;
       _needsTailTruncate = false;
       _readCache?.clear();
       if (!swapped) {
-        if (_lockStrategy case final GenerationAwareLockStrategy genLock) {
-          genLock.writeGenerationSync(output.superblock.generation);
-        }
+        writeLockStateForSuperblock(_lockStrategy, output.superblock);
       }
     } on Object {
       if (swapped || beforeSwapReached) {
@@ -1948,13 +2304,12 @@ final class WalPack {
           _knownTornTailFileLength = reloaded.scan.hadTornTail
               ? reloaded.scan.validEndOffset + reloaded.scan.tornBytes
               : null;
-          _observedLockGeneration = reloaded.superblock.generation;
+          _pendingFullReload = false;
+          _observedLockState = _stateLockSnapshot();
           _hasUnflushedWrites = false;
           _needsTailTruncate = false;
           _readCache?.clear();
-          if (_lockStrategy case final GenerationAwareLockStrategy genLock) {
-            genLock.writeGenerationSync(reloaded.superblock.generation);
-          }
+          writeLockStateForSuperblock(_lockStrategy, reloaded.superblock);
         } on Object catch (reloadError) {
           _poisonedError = reloadError;
           _readCache?.clear();
@@ -1963,6 +2318,13 @@ final class WalPack {
       rethrow;
     }
   }
+}
+
+LockSnapshotState? _readLockSnapshotStateFor(LockStrategy lockStrategy) {
+  if (lockStrategy case final SnapshotIdentityLockStrategy snapLock) {
+    return snapLock.readSnapshotStateSync();
+  }
+  return null;
 }
 
 void _validateOptions(WalPackOptions options, CodecRegistry codecs) {

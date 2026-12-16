@@ -74,9 +74,7 @@ Future<void> initializeEmptyContainer({
   }
   await backend.writeSegmentsAt(0, [sbBytes]);
   await backend.flush();
-  if (lockStrategy case final GenerationAwareLockStrategy genLock) {
-    genLock.writeGenerationSync(initialSb.generation);
-  }
+  writeLockStateForSuperblock(lockStrategy, initialSb);
 }
 
 /// Reads and decodes the superblock at offset `0`, checking magic and format
@@ -228,17 +226,34 @@ Future<LoadedContainer> loadFullFromBackend({
   );
 }
 
-/// Checks whether [lockStrategy]'s persisted generation state matches
-/// [generation] (including any unfinished two-phase pending generation).
-bool lockGenerationNeedsSync(LockStrategy lockStrategy, int generation) {
-  if (lockStrategy case final TwoPhaseGenerationLockStrategy twoPhase) {
-    final state = twoPhase.readGenerationStateSync();
-    return state.committed != generation || state.pending != generation;
-  }
-  if (lockStrategy case final GenerationAwareLockStrategy genLock) {
-    return genLock.readGenerationSync() != generation;
+/// Checks whether [lockStrategy]'s persisted generation and snapshot identity
+/// state matches [superblock] (including any unfinished two-phase pending
+/// generation).
+bool lockStateNeedsSync(LockStrategy lockStrategy, Superblock superblock) {
+  if (lockStrategy case final SnapshotIdentityLockStrategy snapLock) {
+    final state = snapLock.readSnapshotStateSync();
+    return state.committed != superblock.generation ||
+        state.pending != superblock.generation ||
+        state.containerId != superblock.containerId ||
+        state.snapshotId != superblock.snapshotId;
   }
   return false;
+}
+
+/// Persists [superblock]'s generation and snapshot identity into
+/// [lockStrategy] while holding an exclusive lock.
+void writeLockStateForSuperblock(
+  LockStrategy lockStrategy,
+  Superblock superblock,
+) {
+  if (lockStrategy case final SnapshotIdentityLockStrategy snapLock) {
+    snapLock.writeSnapshotStateSync(
+      committed: superblock.generation,
+      pending: superblock.generation,
+      containerId: superblock.containerId,
+      snapshotId: superblock.snapshotId,
+    );
+  }
 }
 
 /// Acquires an exclusive lock to truncate any torn WAL tail (quarantining a
@@ -300,10 +315,8 @@ healTornTailAndSyncLockGeneration({
       limits: limits,
     );
   }
-  if (lockStrategy case final GenerationAwareLockStrategy genLock) {
-    if (lockGenerationNeedsSync(genLock, active.superblock.generation)) {
-      genLock.writeGenerationSync(active.superblock.generation);
-    }
+  if (lockStateNeedsSync(lockStrategy, active.superblock)) {
+    writeLockStateForSuperblock(lockStrategy, active.superblock);
   }
   return (
     loaded: active,

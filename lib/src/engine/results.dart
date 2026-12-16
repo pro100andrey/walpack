@@ -95,6 +95,7 @@ final class CommitConflict extends CommitResult {
     required this.actualSeq,
     required this.missingFrames,
     required this.wasCompacted,
+    this.wasReplaced = false,
   });
 
   /// Sequence number the caller expected to commit on top of.
@@ -111,13 +112,18 @@ final class CommitConflict extends CommitResult {
   /// `true` if an external process ran `compact()` while this handle lagged.
   final bool wasCompacted;
 
+  /// `true` if the container at this path was externally replaced, recreated,
+  /// rolled back, or diverged rather than monotonically compacted.
+  final bool wasReplaced;
+
   @override
   int get seq => actualSeq;
 
   @override
   String toString() =>
       'CommitConflict(expectedSeq: $expectedSeq, actualSeq: $actualSeq, '
-      'missingFrames: ${missingFrames.length}, wasCompacted: $wasCompacted)';
+      'missingFrames: ${missingFrames.length}, wasCompacted: $wasCompacted, '
+      'wasReplaced: $wasReplaced)';
 }
 
 /// Outcome returned by `WalPack.sync()`.
@@ -164,11 +170,16 @@ final class SyncAppended extends SyncResult {
       'frames: ${frames.length})';
 }
 
-/// Returned when an external process replaced the container via compaction,
-/// causing this handle to reload the new Base Snapshot cleanly.
+/// Returned when an external process replaced the container via compaction or
+/// external file replacement/rollback, causing this handle to reload the new
+/// Base Snapshot cleanly.
 final class SyncCompacted extends SyncResult {
   /// Creates a [SyncCompacted] result.
-  const SyncCompacted({required this.generation, required this.seq});
+  const SyncCompacted({
+    required this.generation,
+    required this.seq,
+    this.wasReplaced = false,
+  });
 
   /// New compaction generation loaded from storage.
   final int generation;
@@ -176,6 +187,13 @@ final class SyncCompacted extends SyncResult {
   /// Latest sequence number after reloading.
   final int seq;
 
+  /// `true` when the container was externally replaced, recreated, rolled back,
+  /// or diverged rather than monotonically compacted from the same container
+  /// lineage.
+  final bool wasReplaced;
+
   @override
-  String toString() => 'SyncCompacted(generation: $generation, seq: $seq)';
+  String toString() =>
+      'SyncCompacted(generation: $generation, seq: $seq, '
+      'wasReplaced: $wasReplaced)';
 }

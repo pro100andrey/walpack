@@ -344,19 +344,29 @@ void main() {
         await peer.sync();
         expect(peer.generation, 1);
 
-        // Case A: Crash after writing [1, 2] to .lock before rename (gen 1).
+        // Case A: Crash after writing [1, 2, cid, 0] to .lock before rename.
         final lockStrategy = AdjacentLockStrategy(path);
         await lockStrategy.withExclusiveLock(() async {
-          lockStrategy.writeGenerationStateSync(committed: 1, pending: 2);
+          lockStrategy.writeSnapshotStateSync(
+            committed: 1,
+            pending: 2,
+            containerId: writer.containerId,
+            snapshotId: WalPackId.zero,
+          );
         });
         // Peer must reopen & inspect superblock (sees disk gen 1).
         expect(await peer.sync(), isA<SyncUpToDate>());
-        // Next writer commit heals .lock back to [1, 1].
+        // Next writer commit heals .lock back to [1, 1, cid, sid].
         await writer.putChunk('k2', _utf8('v2'));
         await lockStrategy.withSharedLock(() async {
           expect(
-            lockStrategy.readGenerationStateSync(),
-            equals((committed: 1, pending: 1)),
+            lockStrategy.readSnapshotStateSync(),
+            equals((
+              committed: 1,
+              pending: 1,
+              containerId: writer.containerId,
+              snapshotId: writer.snapshotId,
+            )),
           );
         });
 
@@ -364,7 +374,12 @@ void main() {
         await writer.compact();
         expect(writer.generation, 2);
         await lockStrategy.withExclusiveLock(() async {
-          lockStrategy.writeGenerationStateSync(committed: 1, pending: 2);
+          lockStrategy.writeSnapshotStateSync(
+            committed: 1,
+            pending: 2,
+            containerId: writer.containerId,
+            snapshotId: WalPackId.zero,
+          );
         });
         // Peer sees committed=1 != pending=2 -> reopens, observes disk gen 2!
         final syncRes = await peer.sync();
@@ -372,12 +387,18 @@ void main() {
         expect(peer.generation, 2);
         expect(await peer.readChunk('k2'), equals(_utf8('v2')));
 
-        // Peer commit heals .lock to [2, 2] without writing to unlinked inode.
+        // Peer commit heals .lock to [2, 2, cid, sid] without writing to
+        // unlinked inode.
         await peer.putChunk('k3', _utf8('v3'));
         await lockStrategy.withSharedLock(() async {
           expect(
-            lockStrategy.readGenerationStateSync(),
-            equals((committed: 2, pending: 2)),
+            lockStrategy.readSnapshotStateSync(),
+            equals((
+              committed: 2,
+              pending: 2,
+              containerId: writer.containerId,
+              snapshotId: writer.snapshotId,
+            )),
           );
         });
         await writer.sync();
@@ -774,6 +795,8 @@ void main() {
             walStartOffset: superblockSize + 16,
             baseSeq: 0,
             entryCount: 0,
+            containerId: WalPackId(1, 1),
+            snapshotId: WalPackId(2, 2),
           ),
         );
         expect(decodeSuperblock(compatSb).compatFlags, 1 << 5);
@@ -790,6 +813,8 @@ void main() {
             walStartOffset: superblockSize,
             baseSeq: 0,
             entryCount: 0,
+            containerId: WalPackId(1, 1),
+            snapshotId: WalPackId(2, 2),
           ),
         );
         expect(
@@ -1109,7 +1134,11 @@ void main() {
 
         await expectLater(
           WalPack.inMemory(initialBytes: v1),
-          throwsA(isA<WalPackUnsupportedVersionException>()),
+          throwsA(
+            isA<WalPackUnsupportedVersionException>()
+                .having((e) => e.foundVersion, 'foundVersion', 1)
+                .having((e) => e.maxSupported, 'maxSupported', 2),
+          ),
         );
 
         final dir = Directory.systemTemp.createTempSync('wpk_v1_');
@@ -1235,8 +1264,8 @@ void main() {
           throwsA(isA<WalPackCorruptException>()),
         );
 
-        // Non-zero reserved bytes (68..123) rejected when no unknown compat.
-        final badResTail = encodeSuperblock(Superblock.initial())..[80] = 0x42;
+        // Non-zero reserved bytes (84..123) rejected when no unknown compat.
+        final badResTail = encodeSuperblock(Superblock.initial())..[90] = 0x42;
         expect(
           () => decodeSuperblock(reseal(badResTail)),
           throwsA(isA<WalPackCorruptException>()),
@@ -1255,8 +1284,10 @@ void main() {
             walStartOffset: superblockSize,
             baseSeq: 0,
             entryCount: 0,
+            containerId: WalPackId(1, 1),
+            snapshotId: WalPackId(2, 2),
           ),
-        )..[80] = 0x42;
+        )..[90] = 0x42;
         expect(decodeSuperblock(reseal(compatWithExt)).compatFlags, 1 << 4);
 
         // Partial-zero / non-printable appId rejected.

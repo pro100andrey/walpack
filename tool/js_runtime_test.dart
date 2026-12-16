@@ -3,6 +3,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:walpack/src/format/safe_uint64.dart';
+import 'package:walpack/testing.dart';
 import 'package:walpack/walpack.dart';
 
 const bool _isJs = identical(0, 0.0);
@@ -239,7 +240,53 @@ Future<void> main() async {
 
   final report = await pack.verifyIntegrity();
   _expect(report.isValid, 'verifyIntegrity: ${report.errors}');
+  _expect(!pack.containerId.isZero, 'containerId non-zero');
+  _expect(!pack.snapshotId.isZero, 'snapshotId non-zero');
   await pack.close();
+
+  // Verify WalPackId 32-bit unsigned masking & SharedMemoryStorage replacement
+  // detection across JS and WASM targets.
+  const idMasked = WalPackId(-1, 0x12345678);
+  _expect(idMasked.lo == 0xFFFFFFFF, 'WalPackId lo mask');
+  _expect(idMasked.hi == 0x12345678, 'WalPackId hi');
+  _expect(idMasked.toHex() == '12345678ffffffff', 'WalPackId toHex');
+  final randId = WalPackId.random(Random(7));
+  _expect(!randId.isZero && randId.toHex().length == 16, 'WalPackId.random');
+
+  final shared = SharedMemoryStorage();
+  final w = await WalPack.open(
+    backend: shared.openBackend(),
+    options: WalPackOptions(lockStrategy: shared.openLock()),
+  );
+  await w.putChunk('k', Uint8List.fromList(utf8.encode('old')));
+  await w.compact();
+  final r = await WalPack.open(
+    backend: shared.openBackend(),
+    options: WalPackOptions(
+      readCacheBytes: 1024 * 64,
+      lockStrategy: shared.openLock(),
+    ),
+  );
+  _expectBytesEqual(
+    (await r.readChunk('k'))!,
+    Uint8List.fromList(utf8.encode('old')),
+    'shared initial read',
+  );
+  final alt = await WalPack.inMemory();
+  await alt.putChunk('k', Uint8List.fromList(utf8.encode('replaced-same-gen')));
+  await alt.compact();
+  final altBytes = await alt.exportBytes();
+  await alt.close();
+  final rawSwap = shared.openBackend();
+  await rawSwap.atomicReplace((temp) => temp.writeSegmentsAt(0, [altBytes]));
+  await rawSwap.close();
+  _expectBytesEqual(
+    (await r.readChunk('k'))!,
+    Uint8List.fromList(utf8.encode('replaced-same-gen')),
+    'shared replaced read',
+  );
+  await r.close();
+  await w.close();
 
   // CLI verification script reports completion to stdout.
   // ignore: avoid_print

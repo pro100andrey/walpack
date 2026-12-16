@@ -5,11 +5,11 @@ import 'package:pro_binary/pro_binary.dart';
 
 import '../errors.dart';
 import '../integrity/crc32c.dart';
+import '../integrity/walpack_id.dart';
 import 'constants.dart';
 import 'safe_uint64.dart';
 
-/// Decoded 128-byte header at offset `0` of every `WLPK` v2 `walpack`
-/// container.
+/// Decoded 128-byte header at offset `0` of every `WLPK` `walpack` container.
 @immutable
 final class Superblock {
   /// Creates a [Superblock].
@@ -23,15 +23,20 @@ final class Superblock {
     required this.walStartOffset,
     required this.baseSeq,
     required this.entryCount,
-    int? compatFlags,
-    int? flags,
+    this.containerId = WalPackId.zero,
+    this.snapshotId = WalPackId.zero,
+    this.compatFlags = 0,
     this.incompatFlags = 0,
     this.indexLength = 0,
     this.indexCrc32 = 0,
-  }) : compatFlags = compatFlags ?? flags ?? 0;
+  });
 
   /// Creates an initial empty [Superblock] for a newly initialized container.
-  factory Superblock.initial({String? appId}) => Superblock(
+  factory Superblock.initial({
+    String? appId,
+    WalPackId? containerId,
+    WalPackId? snapshotId,
+  }) => Superblock(
     formatVersion: walPackFormatVersion,
     appId: appId,
     generation: 1,
@@ -41,6 +46,8 @@ final class Superblock {
     walStartOffset: superblockSize,
     baseSeq: 0,
     entryCount: 0,
+    containerId: containerId ?? WalPackId.random(),
+    snapshotId: snapshotId ?? WalPackId.random(),
   );
 
   /// Container binary format version.
@@ -48,15 +55,12 @@ final class Superblock {
 
   /// Compatible header bitmask (`superblockFlagHasBaseIndex`, etc.).
   ///
-  /// Older v2 readers may safely ignore unknown bits in [compatFlags].
+  /// Older readers may safely ignore unknown bits in [compatFlags].
   final int compatFlags;
 
   /// Incompatible header bitmask. Any unknown bit causes readers to throw
   /// [WalPackUnsupportedException].
   final int incompatFlags;
-
-  /// Alias for [compatFlags].
-  int get flags => compatFlags;
 
   /// Optional 4-character ASCII application identifier (`null` if unset).
   final String? appId;
@@ -69,6 +73,14 @@ final class Superblock {
 
   /// Whether this compacted snapshot includes a Base Index section.
   bool get hasBaseIndex => (compatFlags & superblockFlagHasBaseIndex) != 0;
+
+  /// Stable 64-bit container identity preserved across `compact()`
+  /// ([WalPackId.zero] only on uncompacted pre-`0.4.0` containers).
+  final WalPackId containerId;
+
+  /// Per-snapshot 64-bit identity rotated on every `compact()`
+  /// ([WalPackId.zero] only on uncompacted pre-`0.4.0` containers).
+  final WalPackId snapshotId;
 
   /// Byte offset where the optional Base Index section begins.
   int get indexOffset => tocOffset + tocLength;
@@ -104,8 +116,8 @@ const int _maxFileOffset = maxJsSafeInteger;
 /// superblock.
 const int superblockCrcOffset = superblockSize - 4;
 
-/// Number of reserved zero bytes before `superblockCrc32` (`68..124`).
-const _reservedBytes = 56;
+/// Number of reserved zero bytes before `superblockCrc32` (`84..124`).
+const _reservedBytes = 40;
 
 final _zeroReserved = Uint8List(_reservedBytes);
 
@@ -164,6 +176,10 @@ Uint8List encodeSuperblock(Superblock superblock, {BinaryWriter? writer}) {
   writeSafeUint64(w, superblock.baseSeq);
   w
     ..writeUint32(superblock.entryCount, .little)
+    ..writeUint32(superblock.containerId.lo, .little)
+    ..writeUint32(superblock.containerId.hi, .little)
+    ..writeUint32(superblock.snapshotId.lo, .little)
+    ..writeUint32(superblock.snapshotId.hi, .little)
     ..writeBytes(_zeroReserved);
 
   // Compute CRC32-C over bytes [start .. start + 124).
@@ -247,6 +263,12 @@ Superblock decodeSuperblock(Uint8List bytes) {
   final walStartOffset = readSafeUint64(r);
   final baseSeq = readSafeUint64(r);
   final entryCount = r.readUint32(.little);
+  final cLo = r.readUint32(.little);
+  final cHi = r.readUint32(.little);
+  final sLo = r.readUint32(.little);
+  final sHi = r.readUint32(.little);
+  final containerId = WalPackId(cLo, cHi);
+  final snapshotId = WalPackId(sLo, sHi);
 
   if ((incompatFlags & ~superblockIncompatFlagsKnownMask) != 0) {
     throw WalPackUnsupportedException(
@@ -257,6 +279,12 @@ Superblock decodeSuperblock(Uint8List bytes) {
   if (generation < 1) {
     throw WalPackCorruptException(
       'Invalid superblock generation: $generation',
+    );
+  }
+  if (containerId.isZero != snapshotId.isZero) {
+    throw const WalPackCorruptException(
+      'Inconsistent superblock identity: containerId and snapshotId must both '
+      'be set or both be zero',
     );
   }
   // Offsets beyond 2^53 are impossible for real files and would overflow
@@ -288,7 +316,7 @@ Superblock decodeSuperblock(Uint8List bytes) {
         '0x${reserved0.toRadixString(16)}',
       );
     }
-    for (var i = 68; i < superblockCrcOffset; i++) {
+    for (var i = 84; i < superblockCrcOffset; i++) {
       if (bytes[i] != 0) {
         throw WalPackCorruptException(
           'Non-zero reserved byte in superblock at offset $i: '
@@ -365,5 +393,7 @@ Superblock decodeSuperblock(Uint8List bytes) {
     walStartOffset: walStartOffset,
     baseSeq: baseSeq,
     entryCount: entryCount,
+    containerId: containerId,
+    snapshotId: snapshotId,
   );
 }

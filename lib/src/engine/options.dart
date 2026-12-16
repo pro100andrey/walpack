@@ -4,6 +4,7 @@ import 'package:pro_binary/pro_binary.dart';
 import '../backend/storage_backend.dart';
 import '../codec/chunk_codec.dart';
 import '../format/limits.dart';
+import '../integrity/walpack_id.dart';
 
 /// Controls when `WalPack` automatically triggers Copy-on-Write compaction.
 @immutable
@@ -229,6 +230,8 @@ final class WalPackStats {
     required this.recoveredTornBytes,
     this.quarantinedTornBytes = 0,
     this.quarantinedTailPath,
+    this.containerId = WalPackId.zero,
+    this.snapshotId = WalPackId.zero,
   });
 
   /// Current compaction generation (`>= 1`).
@@ -269,9 +272,19 @@ final class WalPackStats {
   /// artifact (`<path>.torn.<seq>`), or `null` if none was created.
   final String? quarantinedTailPath;
 
+  /// Stable 64-bit container identity preserved across `compact()`
+  /// ([WalPackId.zero] on uncompacted pre-`0.4.0` containers or default stats).
+  final WalPackId containerId;
+
+  /// Per-snapshot 64-bit identity rotated on every `compact()`
+  /// ([WalPackId.zero] on uncompacted pre-`0.4.0` containers or default stats).
+  final WalPackId snapshotId;
+
   @override
   String toString() =>
       'WalPackStats(gen: $generation, baseSeq: $baseSeq, lastSeq: $lastSeq, '
+      'containerId: ${containerId.toHex()}, '
+      'snapshotId: ${snapshotId.toHex()}, '
       'totalBytes: $totalBytes, walBytes: $walBytes, '
       'chunks: $chunkCount, walFrames: $walFrameCount, '
       'recoveredTornBytes: $recoveredTornBytes, '

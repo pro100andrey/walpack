@@ -52,7 +52,6 @@ void main() {
     test('roundtrips 128-byte header and detects corruption/mismatch', () {
       const sb = Superblock(
         formatVersion: walPackFormatVersion,
-        compatFlags: 0,
         appId: 'PICO',
         generation: 12,
         tocOffset: 4096,
@@ -61,6 +60,8 @@ void main() {
         walStartOffset: 4608,
         baseSeq: 999,
         entryCount: 15,
+        containerId: WalPackId(1, 2),
+        snapshotId: WalPackId(3, 4),
       );
 
       final encoded = encodeSuperblock(sb);
@@ -68,7 +69,7 @@ void main() {
 
       final decoded = decodeSuperblock(encoded);
       expect(decoded.formatVersion, sb.formatVersion);
-      expect(decoded.flags, sb.flags);
+      expect(decoded.compatFlags, sb.compatFlags);
       expect(decoded.appId, 'PICO');
       expect(decoded.indexLength, 0);
       expect(decoded.indexCrc32, 0);
@@ -80,6 +81,8 @@ void main() {
       expect(decoded.walStartOffset, 4608);
       expect(decoded.baseSeq, 999);
       expect(decoded.entryCount, 15);
+      expect(decoded.containerId, const WalPackId(1, 2));
+      expect(decoded.snapshotId, const WalPackId(3, 4));
 
       const indexedSb = Superblock(
         formatVersion: walPackFormatVersion,
@@ -94,12 +97,67 @@ void main() {
         walStartOffset: 4864,
         baseSeq: 120,
         entryCount: 15,
+        containerId: WalPackId(10, 20),
+        snapshotId: WalPackId(30, 40),
       );
       final decodedIndexed = decodeSuperblock(encodeSuperblock(indexedSb));
       expect(decodedIndexed.hasBaseIndex, isTrue);
       expect(decodedIndexed.indexCrc32, 0x11223344);
       expect(decodedIndexed.indexOffset, 4608);
       expect(decodedIndexed.indexLength, 256);
+
+      // Legacy 0.3.0 superblock with both IDs zero decodes cleanly.
+      const legacyZeroIdSb = Superblock(
+        formatVersion: walPackFormatVersion,
+        appId: null,
+        generation: 1,
+        tocOffset: superblockSize,
+        tocLength: 0,
+        tocCrc32: 0,
+        walStartOffset: superblockSize,
+        baseSeq: 0,
+        entryCount: 0,
+      );
+      final decodedZero = decodeSuperblock(encodeSuperblock(legacyZeroIdSb));
+      expect(decodedZero.containerId, WalPackId.zero);
+      expect(decodedZero.snapshotId, WalPackId.zero);
+
+      // Inconsistent half-zero identity rejected as corrupt.
+      const halfZeroIdSb = Superblock(
+        formatVersion: walPackFormatVersion,
+        appId: null,
+        generation: 1,
+        tocOffset: superblockSize,
+        tocLength: 0,
+        tocCrc32: 0,
+        walStartOffset: superblockSize,
+        baseSeq: 0,
+        entryCount: 0,
+        snapshotId: WalPackId(1, 1),
+      );
+      expect(
+        () => decodeSuperblock(encodeSuperblock(halfZeroIdSb)),
+        throwsA(isA<WalPackCorruptException>()),
+      );
+
+      // Unsupported format version rejected.
+      const futureVerSb = Superblock(
+        formatVersion: walPackFormatVersion + 1,
+        appId: null,
+        generation: 1,
+        tocOffset: superblockSize,
+        tocLength: 0,
+        tocCrc32: 0,
+        walStartOffset: superblockSize,
+        baseSeq: 0,
+        entryCount: 0,
+        containerId: WalPackId(1, 1),
+        snapshotId: WalPackId(2, 2),
+      );
+      expect(
+        () => decodeSuperblock(encodeSuperblock(futureVerSb)),
+        throwsA(isA<WalPackUnsupportedVersionException>()),
+      );
 
       // Corrupt CRC
       final badCrc = Uint8List.fromList(encoded)..[20] ^= 0x01;
@@ -337,6 +395,8 @@ void main() {
           walStartOffset: superblockSize + baseIdxBytes.length,
           baseSeq: 0,
           entryCount: 0,
+          containerId: const WalPackId(1, 1),
+          snapshotId: const WalPackId(2, 2),
         );
         await memEmptyWithIdx.writeSegmentsAt(0, [
           encodeSuperblock(badSb1),
@@ -354,7 +414,6 @@ void main() {
         final pack = await WalPack.open(backend: backend);
         const badSb2 = Superblock(
           formatVersion: walPackFormatVersion,
-          flags: 0,
           appId: null,
           generation: 1,
           tocOffset: superblockSize,
@@ -363,6 +422,8 @@ void main() {
           walStartOffset: superblockSize,
           baseSeq: 0,
           entryCount: 1,
+          containerId: WalPackId(1, 1),
+          snapshotId: WalPackId(2, 2),
         );
         await backend.writeSegmentsAt(0, [encodeSuperblock(badSb2)]);
         final report2 = await pack.verifyIntegrity();

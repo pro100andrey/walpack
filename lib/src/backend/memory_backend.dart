@@ -1,6 +1,8 @@
 import 'dart:math' show Random;
 import 'dart:typed_data';
 
+import 'package:meta/meta.dart';
+
 import 'storage_backend.dart';
 
 /// Fast, pure-Dart in-memory [StorageBackend] backed by a growable [Uint8List].
@@ -41,7 +43,17 @@ final class MemoryStorageBackend
   Uint8List _buffer;
   int _length;
   Uint8List? _durable;
+  var _mutationEpoch = 0;
+  var _replaceEpoch = 0;
   var _closed = false;
+
+  /// Internal mutation counter bumped on every write, truncate, swap, or crash.
+  @internal
+  int get mutationEpoch => _mutationEpoch;
+
+  /// Internal replacement counter bumped on every `atomicReplace` swap.
+  @internal
+  int get replaceEpoch => _replaceEpoch;
 
   /// Simulates power loss: discards writes not yet made durable by [flush] or
   /// [atomicReplace], and reopens the backend.
@@ -89,6 +101,7 @@ final class MemoryStorageBackend
     }
     _buffer = next;
     _length = survivingLen;
+    _mutationEpoch++;
     _closed = false;
   }
 
@@ -178,6 +191,7 @@ final class MemoryStorageBackend
     if (end > _length) {
       _length = end;
     }
+    _mutationEpoch++;
   }
 
   @override
@@ -191,6 +205,7 @@ final class MemoryStorageBackend
       _buffer.fillRange(_length, newLength, 0);
     }
     _length = newLength;
+    _mutationEpoch++;
   }
 
   @override
@@ -216,6 +231,8 @@ final class MemoryStorageBackend
     onBeforeSwap?.call();
     _buffer = temp._buffer;
     _length = temp._length;
+    _mutationEpoch++;
+    _replaceEpoch++;
     // Mirrors flush + rename + directory fsync of the file backend.
     _captureDurable();
     onAfterSwap?.call();

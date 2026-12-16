@@ -10,7 +10,7 @@ Add `walpack` to your `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  walpack: ^0.3.0
+  walpack: ^0.4.0
 ```
 
 Import the core cross-platform library everywhere (VM, Flutter, CLI, Web, WASM):
@@ -150,11 +150,11 @@ switch (await pack.sync()) {
     break;
   case SyncAppended(:final frames):
     applyExternalDeltas(frames);
-  case SyncCompacted(:final generation, :final seq):
-    reloadSnapshotState(generation, seq);
+  case SyncCompacted(:final generation, :final seq, :final wasReplaced):
+    reloadSnapshotState(generation, seq, wasReplaced: wasReplaced);
 }
 
-// Push-style updates (cheap polling: lock generation + file length)
+// Push-style updates (hybrid native filesystem events + fallback polling)
 final subscription = pack.watch().listen((change) => refreshUi(change));
 
 // Read-modify-write with automatic retry on conflicts
@@ -187,7 +187,7 @@ final okOrNoOp = (await pack.commit((_) {}, expectedSeq: committed.seq))
     .throwIfConflict();
 ```
 
-See [`doc/architecture.md`](architecture.md#3-multi-process-coordination-asyncrwlock--twophasegenerationlockstrategy) for the default `AdjacentLockStrategy` vs opt-in `TempDirLockStrategy` and POSIX `fcntl` / Windows handle guidelines.
+See [`doc/architecture.md`](architecture.md#3-multi-process-coordination-asyncrwlock--snapshotidentitylockstrategy) for the default `AdjacentLockStrategy` vs opt-in `TempDirLockStrategy` and POSIX `fcntl` / Windows handle guidelines.
 
 ---
 
